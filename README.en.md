@@ -677,6 +677,7 @@ gomoku-bot/
 │     ├─ gui_single_smoke.py  GUI single-player acceptance (real Tk/Chrome)
 │     ├─ p0_acceptance.py     P0 manual acceptance (series/stats panel/profiles/GUI lock)
 │     ├─ p1_acceptance.py     P1 manual acceptance (hint-only/delay policies/replay export/GUI polish)
+│     ├─ rematch_acceptance.py Live online rematch acceptance (opponent-first / GUI series)
 │     └─ README.md             Manual QA notes
 ├─ docs/
 │  └─ screenshot.png       GUI screenshot
@@ -847,6 +848,7 @@ python tests/manual/p0_acceptance.py --fresh
 
 - The first two verify baseline GUI and single-player flows; `p0_acceptance.py` verifies P0 series, stats panel, account-profile controls, and the single-instance lock. They are not part of the default pytest run and do not run in CI; see `tests/manual/README.md` and each script header.
 - `p1_acceptance.py` is the v0.3.0 P1 manual acceptance script: run `python tests/manual/p1_acceptance.py --fresh` to verify hint-only, delay policies, the replay window, SGF export, and related P1 behavior (it exclusively drives real Tk + Chrome, is not part of the default pytest run, and does not run in CI; see the script header).
+- `rematch_acceptance.py` is the live online "Play Again" acceptance script: `python tests/manual/rematch_acceptance.py --only c --fresh` verifies "opponent asks first → browser clicks Accept rematch", and `--only d --fresh` verifies the GUI "Browser · self-test (private room)" two-game auto-rematch series (needs real network and Chrome; not part of the default pytest run).
 - There are also `scripts/engine_smoke.py` (Rapfi smoke test) and `scripts/headless_smoke.py` (two-client private-room protocol smoke test).
 
 <a id="faq"></a>

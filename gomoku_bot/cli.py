@@ -40,7 +40,9 @@ ROOT = Path(__file__).resolve().parent.parent
 _REMATCH_POLL_S = 0.1
 _SINGLE_RESTART_TIMEOUT_S = 30.0
 _HEADLESS_REMATCH_TIMEOUT_S = 25.0
-_BROWSER_REMATCH_TIMEOUT_S = 30.0
+# The page's rematch invite countdown is 60 s ("接受再来一局（60）"), so give a
+# human opponent the full window plus a little slack before giving up.
+_BROWSER_REMATCH_TIMEOUT_S = 65.0
 _HEADLESS_REMATCH_MODES = frozenset({"selfplay", "host", "join"})
 _BROWSER_ONLINE_REMATCH_MODES = frozenset({"browser-selfplay", "browser-host", "browser-join"})
 _NO_REMATCH_MODES = frozenset({"public", "browser-public"})

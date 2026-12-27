@@ -764,7 +764,7 @@ def test_browser_online_host_calls_site_rematch_with_timeout(
 
     assert result.rc == 0
     assert result.site.rematch_calls == 1
-    assert result.site.rematch_timeouts == [30.0]
+    assert result.site.rematch_timeouts == [65.0]
     assert result.site.restart_calls == []
     assert len(FakeController.instances) == 2
     assert [g["result"] for g in _json_lines(stdout, "GAME=")] == ["win", "loss"]

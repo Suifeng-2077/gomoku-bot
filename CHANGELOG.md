@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `tests/manual/rematch_acceptance.py`：在线「再来一局」实网验收脚本（对手先发起 → 浏览器接受；GUI「浏览器·自测（私人房）」连续 2 局）。
+
+### Fixed
+
+- 浏览器在线「再来一局」等待时间由 30 秒提高到 65 秒（`gomoku_bot/cli.py` 的 `_BROWSER_REMATCH_TIMEOUT_S` 与 `gomoku_bot/gui.py` 的 `rematch(timeout=...)`），与页面 60 秒邀请倒计时匹配；此前真人对手超过 30 秒才接受时机器人会提前放弃。离线 1059 项与实网 `browser-selfplay --games 2` 均已复验通过。
+
 ## [v0.3.0] - 2026-12-28
 
 ### Added

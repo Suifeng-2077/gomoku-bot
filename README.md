@@ -677,6 +677,7 @@ gomoku-bot/
 │     ├─ gui_single_smoke.py   GUI 单人模式验收（真实 Tk/Chrome）
 │     ├─ p0_acceptance.py      P0 手动验收（连续对局/战绩面板/账号配置/单实例）
 │     ├─ p1_acceptance.py      P1 手动验收（仅提示/延迟策略/复盘导出/GUI 打磨）
+│     ├─ rematch_acceptance.py 在线「再来一局」实网验收（对手先发起/GUI 连续对局）
 │     └─ README.md             手动验收说明
 ├─ docs/
 │  └─ screenshot.png       GUI 截图
@@ -847,6 +848,7 @@ python tests/manual/p0_acceptance.py --fresh
 
 - 前两个脚本验证基础 GUI 与单人模式流程；`p0_acceptance.py` 验证 P0 连续对局、战绩面板、账号配置控件与单实例锁；它们均不属于默认 pytest，也不会在 CI 运行，详见 `tests/manual/README.md` 与各脚本头部说明。
 - `p1_acceptance.py` 是 v0.3.0 的 P1 手动验收脚本：运行 `python tests/manual/p1_acceptance.py --fresh` 可验证仅提示、延迟策略、复盘窗口、导出 SGF 等（独占真实 Tk + Chrome，不属于默认 pytest，也不会在 CI 运行；详见脚本头部说明）。
+- `rematch_acceptance.py` 是在线「再来一局」实网验收脚本：`python tests/manual/rematch_acceptance.py --only c --fresh` 验证「对手先发起 → 浏览器点接受再来一局」，`--only d --fresh` 验证 GUI「浏览器·自测（私人房）」连续 2 局自动续局（需要真实网络与 Chrome，不属于默认 pytest）。
 - 另有 `scripts/engine_smoke.py`（Rapfi 冒烟）和 `scripts/headless_smoke.py`（协议双客户端私人房冒烟）。
 
 <a id="faq"></a>

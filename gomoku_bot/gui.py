@@ -1544,7 +1544,8 @@ class GomokuGui:
             if not callable(rematch):
                 return False, "当前浏览器站点适配器不支持自动再来一局（缺少 rematch 方法），请手动重新开始一局"
             try:
-                ok = bool(rematch(timeout=30.0))
+                # 页面“再来一局/接受再来一局(60)”倒计时为 60 秒，给真人对手留足时间。
+                ok = bool(rematch(timeout=65.0))
             except TypeError:
                 try:
                     ok = bool(rematch())
