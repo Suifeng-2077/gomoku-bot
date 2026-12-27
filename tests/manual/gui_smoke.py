@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Independent GUI acceptance smoke test for gomoku-bot.
 
 The script instantiates the real ``GomokuGui`` inside a Tk root, drives it
@@ -12,10 +12,18 @@ It never edits application source code. Outputs (all inside the QA scope):
     logs/gui_qa_*_events.jsonl      copies of the controller event logs
     logs/gui_qa_*_headless_*.log    copies of the headless client logs
 
+This file lives in ``tests/manual/``.  ``ROOT`` is resolved by walking up from
+this file to the ancestor that contains the ``gomoku_bot`` package (normally
+``tests/manual/gui_smoke.py -> parents[2]``), so every path below stays
+anchored at the project root regardless of the current working directory:
+``ROOT/logs`` (results, screenshots, event-log copies), ``ROOT/gomoku_bot``
+(the GUI under test), ``ROOT/gui_config.json`` (the user's saved config,
+never overwritten by this harness) and ``ROOT/profiles`` (browser profiles).
+
 Usage:
-    python scripts/gui_smoke.py                       # all cases
-    python scripts/gui_smoke.py --only canvas,config  # subset
-    python scripts/gui_smoke.py --only browser --fresh
+    python tests/manual/gui_smoke.py                       # all cases
+    python tests/manual/gui_smoke.py --only canvas,config  # subset
+    python tests/manual/gui_smoke.py --only browser --fresh
 """
 
 from __future__ import annotations
@@ -34,7 +42,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
+# Locate the project root: the nearest ancestor that contains the gomoku_bot
+# package.  For tests/manual/gui_smoke.py this is parents[2].
+ROOT = next(
+    (p for p in Path(__file__).resolve().parents if (p / "gomoku_bot").is_dir()),
+    Path(__file__).resolve().parents[2],
+)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -596,7 +609,7 @@ class GuiQaHarness:
                 "screenshot": shot,
             },
             "repro": [
-                "python scripts/gui_smoke.py --only canvas",
+                "python tests/manual/gui_smoke.py --only canvas",
                 "等价手动：启动 GUI；构造 board[7][7]=1, board[7][6]=2, board[8][8]=1, board[8][7]=2, board[6][6]=1 的 snapshot，令 g.q.put(('snapshot', snap))；等待 100ms 轮询后观察“实时棋盘”。",
             ],
             "suggestion": "" if passed else "检查 _poll_queue 的 snapshot 分支 / _draw_board 的坐标与颜色映射，见 checks 中为 False 的项。",
@@ -731,7 +744,7 @@ class GuiQaHarness:
             "subcases": subcases,
             "evidence": {"subcases": subcases},
             "repro": [
-                "python scripts/gui_smoke.py --only config",
+                "python tests/manual/gui_smoke.py --only config",
                 "手动等价：设置 延迟最小=2.0、延迟最大=1.0 → 开始（会弹“参数错误：延迟要求 0 <= 最小 <= 最大”）；思考时间=10 → 弹“思考时间至少 50ms”；模式=无浏览器·加入私人房 且邀请链接为空 → 弹“加入私人房需要填写邀请链接”。",
             ],
             "suggestion": "" if passed else "见 subcases 中 passed=false 的项。",
@@ -832,7 +845,7 @@ class GuiQaHarness:
                 "config_saved_by_on_start": self.last_saved_config(),
             },
             "repro": [
-                "python scripts/gui_smoke.py --only host_stop",
+                "python tests/manual/gui_smoke.py --only host_stop",
                 "手动等价：模式选“无浏览器·私人房开房”，昵称 QA_HostBot，点“开始”，等约 1.5 秒（此时状态应为“运行中…”并等待对手加入），点“停止”。",
             ],
             "suggestion": "" if passed else "见 checks 中为 False 的项；若 worker_thread_exited 为 False 需检查 _worker finally 是否在 create_room 阻塞期间无法退出。",
@@ -914,7 +927,7 @@ class GuiQaHarness:
                 "config_saved_by_on_start": self.last_saved_config(),
             },
             "repro": [
-                "python scripts/gui_smoke.py --only invite",
+                "python tests/manual/gui_smoke.py --only invite",
                 "手动等价：模式选“无浏览器·私人房开房”，点“开始”，等待约 1–3 秒，观察“邀请链接”输入框自动出现 https://... 链接且日志出现“邀请链接已自动复制到剪贴板”。",
             ],
             "suggestion": "" if passed else "检查 _worker 的 host 分支是否 q.put(('invite', url)) 以及 _poll_queue 的 invite 分支。",
@@ -1026,7 +1039,7 @@ class GuiQaHarness:
                 "config_saved_by_on_start": self.last_saved_config(),
             },
             "repro": [
-                "python scripts/gui_smoke.py --only selfplay",
+                "python tests/manual/gui_smoke.py --only selfplay",
                 "手动等价：模式选“无浏览器·自测（私人房）”，昵称 QA_Bot，脚本对手名 QA_Dummy，思考时间 300，延迟 0.2–0.5，点“开始”，等待状态栏出现“已结束：…胜者=…”。",
             ],
             "suggestion": "" if passed else "见 checks 中为 False 的项；对照 logs/gui_qa_selfplay_events.jsonl 与 headless 日志定位。",
@@ -1055,7 +1068,7 @@ class GuiQaHarness:
             "summary": f"{log_lines_count} non-empty lines (selfplay log); start_banner={checks['log_contains_start_banner']}; RESULT={checks['log_contains_result_line']}; move_events={checks['log_contains_move_events']}; stop_notice={checks['log_contains_stop_request']}; auto_copy_notice={checks['log_contains_auto_copy_notice']}",
             "checks": checks,
             "evidence": {"selfplay_log_line_count": log_lines_count, "observed_in": sorted(self.log_obs.keys()), "log_tail": lines[-30:]},
-            "repro": ["python scripts/gui_smoke.py --only selfplay,invite,log_text", "查看“日志”文本框是否出现开始分隔线、逐手事件与 RESULT 行。"],
+            "repro": ["python tests/manual/gui_smoke.py --only selfplay,invite,log_text", "查看“日志”文本框是否出现开始分隔线、逐手事件与 RESULT 行。"],
             "suggestion": "" if passed else "检查 _setup_logging 是否把 QueueHandler 挂到 root logger，以及 _poll_queue 是否消费 log 消息。",
         }
 
@@ -1218,7 +1231,7 @@ class GuiQaHarness:
                 "config_saved_by_on_start": self.last_saved_config(),
             },
             "repro": [
-                "python scripts/gui_smoke.py --only browser",
+                "python tests/manual/gui_smoke.py --only browser",
                 "手动等价：模式选“浏览器·自测（私人房）”，昵称 QA_ClickBot，脚本对手名 QA_Dummy，思考时间 500，延迟 0.5–1.0，CF 等待 45，点“开始”；Chrome 弹出后若出现 Cloudflare 验证页，在 45 秒内手动点勾选框。",
             ],
             "suggestion": "" if verdict == "PASS" else ("环境阻塞：Cloudflare 未在 cf_wait 内自动通过。可重跑（持久化 profile 往往已带 cf_clearance），或在 Chrome 窗口内人工点一次验证；不建议把它记为对局逻辑缺陷。" if verdict == "BLOCKED" else "见 reason / log_tail / events_summary 定位。"),

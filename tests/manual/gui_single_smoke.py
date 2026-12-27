@@ -12,6 +12,13 @@ Cases (``--only`` accepts a comma separated subset):
     extreme_stop      extreme + white long game: press stop after first click, buttons/log recover
     log_text          log box non-empty and contains start / single started / clicks / RESULT / stop
 
+This file lives in ``tests/manual/``; ``ROOT`` is the nearest ancestor of this
+file that contains the ``gomoku_bot`` package (normally ``parents[2]``), so
+``ROOT/logs``, ``ROOT/gomoku_bot``, ``ROOT/profiles`` and ``ROOT/gui_config.json``
+all stay anchored at the project root regardless of the current directory.
+The self-reinvocation for ``restore_check`` uses this file's absolute path
+with ``cwd=ROOT``, so it keeps working after the move.
+
 The real GUI persists its config to ROOT/gui_config.json and loads it at start.
 To keep the user's saved configuration untouched, this harness redirects
 ``gomoku_bot.gui.load_config`` / ``save_config`` to the QA-scoped file
@@ -41,7 +48,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
+# Locate the project root: the nearest ancestor that contains the gomoku_bot
+# package.  For tests/manual/gui_single_smoke.py this is parents[2].
+ROOT = next(
+    (p for p in Path(__file__).resolve().parents if (p / "gomoku_bot").is_dir()),
+    Path(__file__).resolve().parents[2],
+)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -657,7 +669,7 @@ class SingleQaHarness:
                 "screenshot": shot,
             },
             "repro": [
-                "python scripts/gui_single_smoke.py --only easy_black",
+                "python tests/manual/gui_single_smoke.py --only easy_black",
                 "手动等价：模式选“浏览器·单人人机对战”，人机难度 easy，先后手 black，思考 500ms，延迟 0.2–0.5，最多手数 80，点开始；等状态栏出现“已结束：状态=ended 胜者=… 负者=…”（约 15–30 秒）。",
             ],
             "suggestion": "" if verdict == "PASS" else "见 checks 中为 False 的项与 evidence.log_tail / events_summary。",
@@ -808,7 +820,7 @@ class SingleQaHarness:
                 "screenshot": shot,
             },
             "repro": [
-                "python scripts/gui_single_smoke.py --only extreme_white",
+                "python tests/manual/gui_single_smoke.py --only extreme_white",
                 "手动等价：模式选“浏览器·单人人机对战”，人机难度 extreme，先后手 white，思考 1500ms，延迟 0.2–0.5，最多手数 2，点开始；观察 AI 先落一颗黑子，机器人随后自动点 2 颗白子后以“已结束：状态=max_moves 点击=2手 …”收尾。",
             ],
             "suggestion": "" if verdict == "PASS" else "见 checks 中为 False 的项与 evidence.log_tail / events_summary。",
@@ -926,7 +938,7 @@ class SingleQaHarness:
                 "config_saved_by_on_start": self.last_saved_config(),
             },
             "repro": [
-                "python scripts/gui_single_smoke.py --only easy_black,extreme_white,config_roundtrip",
+                "python tests/manual/gui_single_smoke.py --only easy_black,extreme_white,config_roundtrip",
                 "手动等价：选“浏览器·单人人机对战”，难度 easy/先后手 black 点开始（保存），再改成 extreme/white 点开始（保存）；查看 gui_config.json 的 single_difficulty/single_side；关闭后重新打开 GUI，控件应恢复为上次保存的模式/难度/先后手。",
             ],
             "suggestion": "" if passed else "见 checks 中为 False 的项；注意 QA 为不覆盖真实 gui_config.json，把 load/save 重定向到了 logs/gui_single_qa_config.json，真实函数与 GUI 启动代码路径未改动。",
@@ -1045,7 +1057,7 @@ class SingleQaHarness:
                 "notes": "_on_stop() 同步把状态设为“正在停止…”；若此刻队列里已有 worker 在停止前发出的 snapshot，_poll_queue 的 snapshot 分支会把状态短暂改回“运行中 · 我=… · 等对手”，随后 finished 到达时变为“已结束：状态=stopped …”。属显示层的瞬时覆盖，不影响停止本身。",
             },
             "repro": [
-                "python scripts/gui_single_smoke.py --only extreme_stop",
+                "python tests/manual/gui_single_smoke.py --only extreme_stop",
                 "手动等价：模式选“浏览器·单人人机对战”，难度 extreme，先后手 white，最多手数 100，点开始；等机器人自动落下第一颗白子后点“停止”，观察状态先变“正在停止…”，随后在数秒内变“已结束：状态=stopped …”，开始按钮恢复、停止按钮变灰。",
             ],
             "suggestion": "" if passed else "见 checks 中为 False 的项；若 stop latency 偏大，检查 BotController 轮询与 SinglePlayerSite.close() 的耗时。",
@@ -1089,7 +1101,7 @@ class SingleQaHarness:
                 "extreme_log_tail": log_tail(extreme_log, 18),
                 "stop_log_tail": log_tail(stop_log, 14),
             },
-            "repro": ["python scripts/gui_single_smoke.py --only easy_black,extreme_white,extreme_stop,log_text", "查看“日志”文本框内容。"],
+            "repro": ["python tests/manual/gui_single_smoke.py --only easy_black,extreme_white,extreme_stop,log_text", "查看“日志”文本框内容。"],
             "suggestion": "" if passed else "见 checks 中为 False 的项。",
         }
 
