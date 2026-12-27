@@ -1,4 +1,6 @@
-# Local runtime state, browser profiles and secrets (cookies / login tokens)
+﻿# Local runtime state, browser profiles and secrets (cookies / login tokens)
+games/
+dist/
 profiles/
 logs/
 engines/

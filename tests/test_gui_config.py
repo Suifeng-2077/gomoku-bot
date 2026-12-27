@@ -40,6 +40,10 @@ EXPECTED_DEFAULT = {
     "invite": "",
     "single_difficulty": "extreme",
     "single_side": "black",
+    "games": 1,
+    "auto_rematch": True,
+    "stop_on_loss": False,
+    "profile": "browser_single",
 }
 KNOWN_KEYS = list(EXPECTED_DEFAULT)
 CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -66,7 +70,11 @@ def test_default_config_exact_values_and_key_order():
     assert isinstance(DEFAULT_CONFIG["cf_wait"], int)
     assert isinstance(DEFAULT_CONFIG["single_difficulty"], str)
     assert isinstance(DEFAULT_CONFIG["single_side"], str)
-    assert len(DEFAULT_CONFIG) == 14
+    assert isinstance(DEFAULT_CONFIG["games"], int) and not isinstance(DEFAULT_CONFIG["games"], bool)
+    assert isinstance(DEFAULT_CONFIG["auto_rematch"], bool)
+    assert isinstance(DEFAULT_CONFIG["stop_on_loss"], bool)
+    assert isinstance(DEFAULT_CONFIG["profile"], str)
+    assert len(DEFAULT_CONFIG) == 18
 
 
 def test_root_and_default_path_point_to_project_root():
@@ -78,13 +86,17 @@ def test_validate_empty_fills_all_known_keys_with_defaults():
     result = validate_config({})
     assert result == EXPECTED_DEFAULT
     assert list(result) == KNOWN_KEYS
-    assert len(result) == 14
+    assert len(result) == 18
     assert result is not DEFAULT_CONFIG
     assert isinstance(result["cf_wait"], float)
     assert result["cf_wait"] == 45.0
     assert result["delay_seed"] == 42
     assert result["single_difficulty"] == "extreme"
     assert result["single_side"] == "black"
+    assert result["games"] == 1
+    assert result["auto_rematch"] is True
+    assert result["stop_on_loss"] is False
+    assert result["profile"] == "browser_single"
 
 
 def test_validate_returns_independent_dict_and_does_not_mutate_input():
@@ -417,6 +429,57 @@ def test_delay_seed_invalid_values_raise(bad_seed):
         {"single_side": 0},
         {"single_side": True},
         {"single_side": ["black"]},
+        {"games": 0},
+        {"games": -1},
+        {"games": "0"},
+        {"games": 1.5},
+        {"games": "abc"},
+        {"games": ""},
+        {"games": None},
+        {"games": True},
+        {"games": False},
+        {"games": float("nan")},
+        {"games": float("inf")},
+        {"auto_rematch": 2},
+        {"auto_rematch": -1},
+        {"auto_rematch": 0.5},
+        {"auto_rematch": 1.0},
+        {"auto_rematch": "maybe"},
+        {"auto_rematch": ""},
+        {"auto_rematch": "   "},
+        {"auto_rematch": "2"},
+        {"auto_rematch": None},
+        {"auto_rematch": ["true"]},
+        {"stop_on_loss": 2},
+        {"stop_on_loss": -1},
+        {"stop_on_loss": 0.0},
+        {"stop_on_loss": "maybe"},
+        {"stop_on_loss": ""},
+        {"stop_on_loss": None},
+        {"stop_on_loss": {"true": 1}},
+        {"profile": ""},
+        {"profile": "   "},
+        {"profile": "\t\n"},
+        {"profile": None},
+        {"profile": 123},
+        {"profile": True},
+        {"profile": ["acc"]},
+        {"profile": "a b"},
+        {"profile": "acc 1"},
+        {"profile": "a/b"},
+        {"profile": "a\\b"},
+        {"profile": ".."},
+        {"profile": "../evil"},
+        {"profile": "a..b"},
+        {"profile": "账号"},
+        {"profile": "acc.1"},
+        {"profile": "acc@1"},
+        {"profile": "a" * 41},
+        {"profile": "CON"},
+        {"profile": "nul"},
+        {"profile": "com1"},
+        {"profile": "a\n1"},
+        {"profile": "acc/../browser_single"},
     ],
 )
 def test_invalid_values_raise_value_error_with_chinese_message(patch):
@@ -572,6 +635,12 @@ def test_save_rejects_invalid_config_without_touching_existing_file(tmp_path):
         {"single_difficulty": ""},
         {"single_side": "red"},
         {"single_side": None},
+        {"games": 0},
+        {"games": "many"},
+        {"auto_rematch": "maybe"},
+        {"stop_on_loss": 2},
+        {"profile": "../evil"},
+        {"profile": ""},
     ):
         with pytest.raises(ValueError):
             save_config(bad, path)
@@ -742,6 +811,10 @@ def test_load_partial_config_merges_defaults_and_ignores_unknown(tmp_path):
     assert cfg["invite"] == ""
     assert cfg["single_difficulty"] == "extreme"
     assert cfg["single_side"] == "black"
+    assert cfg["games"] == 1
+    assert cfg["auto_rematch"] is True
+    assert cfg["stop_on_loss"] is False
+    assert cfg["profile"] == "browser_single"
     assert "unknown" not in cfg
     assert list(cfg) == KNOWN_KEYS
 
@@ -804,7 +877,15 @@ def test_load_per_field_fallback_preserves_other_valid_fields(tmp_path, caplog):
 
 def test_load_old_12_key_config_gets_single_mode_defaults(tmp_path):
     """升级前只有 12 个键的配置文件仍能读取，新字段补默认值。"""
-    old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if not key.startswith("single_")}
+    added_later = {
+        "single_difficulty",
+        "single_side",
+        "games",
+        "auto_rematch",
+        "stop_on_loss",
+        "profile",
+    }
+    old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if key not in added_later}
     assert len(old_cfg) == 12
     old_cfg["name"] = "LegacyBot"
     old_cfg["threads"] = 4
@@ -814,8 +895,12 @@ def test_load_old_12_key_config_gets_single_mode_defaults(tmp_path):
     assert cfg["threads"] == 4
     assert cfg["single_difficulty"] == "extreme"
     assert cfg["single_side"] == "black"
+    assert cfg["games"] == 1
+    assert cfg["auto_rematch"] is True
+    assert cfg["stop_on_loss"] is False
+    assert cfg["profile"] == "browser_single"
     assert list(cfg) == KNOWN_KEYS
-    assert len(cfg) == 14
+    assert len(cfg) == 18
 
 
 def test_load_single_fields_valid_values_are_normalized_and_preserved(tmp_path):
@@ -1024,3 +1109,266 @@ def test_load_valid_zero_delay_and_zero_cf_wait(tmp_path):
     assert cfg["delay_max"] == 0.0
     assert cfg["cf_wait"] == 0.0
     assert cfg["time_ms"] == 50
+
+
+# --------------------------------------------------------------------------- #
+# P0：连续对局 / 账号配置（games、auto_rematch、stop_on_loss、profile）
+# --------------------------------------------------------------------------- #
+def test_p0_defaults_and_key_append_positions():
+    assert DEFAULT_CONFIG["games"] == 1 and type(DEFAULT_CONFIG["games"]) is int
+    assert DEFAULT_CONFIG["auto_rematch"] is True
+    assert DEFAULT_CONFIG["stop_on_loss"] is False
+    assert DEFAULT_CONFIG["profile"] == "browser_single"
+    # 原 14 键顺序保持不变，4 个新键按固定顺序追加在末尾。
+    assert KNOWN_KEYS[:14] == [
+        "mode",
+        "name",
+        "opponent_name",
+        "time_ms",
+        "threads",
+        "strength",
+        "delay_min",
+        "delay_max",
+        "delay_seed",
+        "max_moves",
+        "cf_wait",
+        "invite",
+        "single_difficulty",
+        "single_side",
+    ]
+    assert KNOWN_KEYS[14:] == ["games", "auto_rematch", "stop_on_loss", "profile"]
+    assert len(KNOWN_KEYS) == 18
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (1, 1),
+        (9, 9),
+        ("2", 2),
+        (" 3 ", 3),
+        ("1500.0", 1500),
+        ("1e1", 10),
+        (2.0, 2),
+        (100, 100),
+    ],
+)
+def test_games_accepts_positive_integers_and_numeric_strings(raw, expected):
+    result = validate_config({"games": raw})
+    assert result["games"] == expected
+    assert type(result["games"]) is int
+
+
+@pytest.mark.parametrize(
+    ("field", "raw", "expected"),
+    [
+        ("auto_rematch", True, True),
+        ("auto_rematch", False, False),
+        ("auto_rematch", 1, True),
+        ("auto_rematch", 0, False),
+        ("auto_rematch", "true", True),
+        ("auto_rematch", "false", False),
+        ("auto_rematch", " TRUE ", True),
+        ("auto_rematch", "False", False),
+        ("auto_rematch", "1", True),
+        ("auto_rematch", "0", False),
+        ("auto_rematch", "yes", True),
+        ("auto_rematch", "no", False),
+        ("auto_rematch", "on", True),
+        ("auto_rematch", "off", False),
+        ("auto_rematch", "y", True),
+        ("auto_rematch", "n", False),
+        ("auto_rematch", "是", True),
+        ("auto_rematch", "否", False),
+        ("auto_rematch", "开", True),
+        ("auto_rematch", "关", False),
+        ("stop_on_loss", True, True),
+        ("stop_on_loss", False, False),
+        ("stop_on_loss", 1, True),
+        ("stop_on_loss", 0, False),
+        ("stop_on_loss", "true", True),
+        ("stop_on_loss", "false", False),
+        ("stop_on_loss", " True ", True),
+        ("stop_on_loss", "FALSE", False),
+        ("stop_on_loss", "1", True),
+        ("stop_on_loss", "0", False),
+        ("stop_on_loss", "yes", True),
+        ("stop_on_loss", "off", False),
+        ("stop_on_loss", "是", True),
+        ("stop_on_loss", "关闭", False),
+    ],
+)
+def test_bool_fields_accept_bool_int_and_text_spellings(field, raw, expected):
+    result = validate_config({field: raw})
+    assert result[field] is expected
+    assert type(result[field]) is bool
+    # 另一个布尔字段保持默认，不受影响。
+    other = "stop_on_loss" if field == "auto_rematch" else "auto_rematch"
+    assert result[other] is DEFAULT_CONFIG[other]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("browser_single", "browser_single"),
+        ("acc2", "acc2"),
+        ("acc-2", "acc-2"),
+        ("Acc_2", "Acc_2"),
+        ("  acc_3  ", "acc_3"),
+        ("\tA-1_b\n", "A-1_b"),
+        ("a", "a"),
+        ("a" * 40, "a" * 40),
+        ("0", "0"),
+        ("---", "---"),
+    ],
+)
+def test_profile_accepts_valid_names_and_strips_whitespace(raw, expected):
+    result = validate_config({"profile": raw})
+    assert result["profile"] == expected
+    assert type(result["profile"]) is str
+
+
+def test_p0_fields_are_normalized_and_do_not_touch_each_other():
+    result = validate_config(
+        {
+            "name": "KeepMe",
+            "threads": "4",
+            "games": "5",
+            "auto_rematch": "false",
+            "stop_on_loss": 1,
+            "profile": "  acc_2  ",
+        }
+    )
+    assert result["name"] == "KeepMe"
+    assert result["threads"] == 4
+    assert result["games"] == 5 and type(result["games"]) is int
+    assert result["auto_rematch"] is False
+    assert result["stop_on_loss"] is True
+    assert result["profile"] == "acc_2"
+    # 其余旧字段仍为默认值。
+    assert result["time_ms"] == 1500
+    assert result["single_difficulty"] == "extreme"
+    assert result["single_side"] == "black"
+
+
+def test_p0_fields_roundtrip_through_save_and_load(tmp_path):
+    path = tmp_path / "gui_config.json"
+    cfg = {
+        "name": "SeriesBot",
+        "games": "7",
+        "auto_rematch": "false",
+        "stop_on_loss": "true",
+        "profile": " acc-7 ",
+    }
+    save_config(cfg, path)
+    text = path.read_text(encoding="utf-8")
+    on_disk = json.loads(text)
+    assert list(on_disk) == KNOWN_KEYS
+    assert on_disk["games"] == 7 and type(on_disk["games"]) is int
+    assert on_disk["auto_rematch"] is False
+    assert on_disk["stop_on_loss"] is True
+    assert on_disk["profile"] == "acc-7"
+    # JSON 里是真正的布尔/数字字面量，不是字符串。
+    assert '"auto_rematch": false' in text
+    assert '"stop_on_loss": true' in text
+    assert '"games": 7' in text
+
+    loaded = load_config(path)
+    assert loaded == on_disk
+    assert loaded["games"] == 7
+    assert loaded["auto_rematch"] is False
+    assert loaded["stop_on_loss"] is True
+    assert loaded["profile"] == "acc-7"
+
+
+def test_load_old_14_key_config_gets_p0_defaults(tmp_path):
+    """升级前只有 14 个键的配置文件仍能读取，P0 新键补默认值。"""
+    p0_keys = {"games", "auto_rematch", "stop_on_loss", "profile"}
+    old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if key not in p0_keys}
+    assert len(old_cfg) == 14
+    old_cfg["name"] = "Old14"
+    old_cfg["single_difficulty"] = "hard"
+    old_cfg["single_side"] = "white"
+    path = _write_json(tmp_path / "gui_config.json", old_cfg)
+    cfg = load_config(path)
+    assert cfg["name"] == "Old14"
+    assert cfg["single_difficulty"] == "hard"
+    assert cfg["single_side"] == "white"
+    assert cfg["games"] == 1
+    assert cfg["auto_rematch"] is True
+    assert cfg["stop_on_loss"] is False
+    assert cfg["profile"] == "browser_single"
+    assert list(cfg) == KNOWN_KEYS
+    assert len(cfg) == 18
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [
+        ("games", 0),
+        ("games", -3),
+        ("games", "two"),
+        ("games", True),
+        ("auto_rematch", "maybe"),
+        ("auto_rematch", 2),
+        ("auto_rematch", None),
+        ("stop_on_loss", "unknown"),
+        ("stop_on_loss", 1.5),
+        ("stop_on_loss", []),
+        ("profile", "../evil"),
+        ("profile", ""),
+        ("profile", "   "),
+        ("profile", "a/b"),
+        ("profile", "a" * 41),
+        ("profile", None),
+        ("profile", 123),
+    ],
+)
+def test_load_invalid_p0_field_falls_back_default_preserving_others(
+    tmp_path, caplog, bad_field, bad_value
+):
+    path = _write_json(
+        tmp_path / "gui_config.json",
+        {
+            "name": "KeepMe",
+            "time_ms": 420,
+            "threads": 5,
+            "games": 6,
+            "auto_rematch": False,
+            "stop_on_loss": True,
+            "profile": "acc_keep",
+            bad_field: bad_value,
+        },
+    )
+    caplog.set_level(logging.WARNING, logger="gomoku_bot.gui_config")
+    cfg = load_config(path)
+    assert cfg[bad_field] == DEFAULT_CONFIG[bad_field]
+    # 其他合法字段（包括其他 P0 字段）必须保留。
+    assert cfg["name"] == "KeepMe"
+    assert cfg["time_ms"] == 420
+    assert cfg["threads"] == 5
+    for field in ("games", "auto_rematch", "stop_on_loss", "profile"):
+        if field == bad_field:
+            continue
+        assert cfg[field] == {"games": 6, "auto_rematch": False, "stop_on_loss": True, "profile": "acc_keep"}[field]
+    assert bad_field in caplog.text
+    assert list(cfg) == KNOWN_KEYS
+
+
+def test_load_p0_fields_valid_values_are_normalized_and_preserved(tmp_path):
+    path = _write_json(
+        tmp_path / "gui_config.json",
+        {
+            "name": "P0Load",
+            "games": " 4 ",
+            "auto_rematch": " FALSE ",
+            "stop_on_loss": "On",
+            "profile": "\tAcc-9\n",
+        },
+    )
+    cfg = load_config(path)
+    assert cfg["games"] == 4 and type(cfg["games"]) is int
+    assert cfg["auto_rematch"] is False
+    assert cfg["stop_on_loss"] is True
+    assert cfg["profile"] == "Acc-9"
+    assert list(cfg) == KNOWN_KEYS

@@ -12,5 +12,9 @@
   "cf_wait": 45.0,
   "invite": "",
   "single_difficulty": "extreme",
-  "single_side": "black"
+  "single_side": "black",
+  "games": 1,
+  "auto_rematch": true,
+  "stop_on_loss": false,
+  "profile": "browser_single"
 }

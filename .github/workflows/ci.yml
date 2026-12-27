@@ -57,4 +57,14 @@ jobs:
         run: python -m py_compile gomoku_bot/*.py scripts/setup_engine.py
 
       - name: Run offline tests (no engine, no live network)
-        run: python -m pytest tests/test_controller.py tests/test_gui_config.py tests/test_headless.py -q
+        run: |
+          python -m pytest \
+            tests/test_controller.py \
+            tests/test_gui_config.py \
+            tests/test_headless.py \
+            tests/test_stats.py \
+            tests/test_session.py \
+            tests/test_profiles.py \
+            tests/test_cli_session.py \
+            tests/test_release_assets.py \
+            -q

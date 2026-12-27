@@ -1,3 +1,4 @@
-"""Gomoku bot MVP: Rapfi engine + gomoku.com browser automation."""
+﻿"""Gomoku bot: Rapfi engine + gomoku.com browser automation."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+

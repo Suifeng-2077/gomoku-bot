@@ -623,7 +623,7 @@ class SingleQaHarness:
             "log_contains_single_started": "单人人机对战已开始：difficulty=easy side=black" in log,
             "saved_config_has_single_fields": isinstance(saved_file, dict) and saved_file.get("single_difficulty") == "easy" and saved_file.get("single_side") == "black",
             "saved_config_mode_label": isinstance(saved_file, dict) and saved_file.get("mode") == SINGLE_MODE_LABEL,
-            "saved_config_14_keys": isinstance(saved_file, dict) and set(saved_file.keys()) == set(DEFAULT_CONFIG.keys()),
+            "saved_config_18_keys": isinstance(saved_file, dict) and set(saved_file.keys()) == set(DEFAULT_CONFIG.keys()) and len(saved_file) == 18,
         }
 
         if finished and status.startswith("已结束：") and res_status == "ended" and winner in ("me", "ai"):
@@ -895,7 +895,7 @@ class SingleQaHarness:
 
         checks = {
             "saved_file_exists_and_is_json": isinstance(saved_file, dict),
-            "saved_file_has_14_keys": isinstance(saved_file, dict) and set(saved_file.keys()) == set(DEFAULT_CONFIG.keys()) and len(saved_file) == 14,
+            "saved_file_has_18_keys": isinstance(saved_file, dict) and set(saved_file.keys()) == set(DEFAULT_CONFIG.keys()) and len(saved_file) == 18,
             "saved_mode_is_single_label": isinstance(saved_file, dict) and saved_file.get("mode") == SINGLE_MODE_LABEL,
             "saved_single_difficulty_extreme": isinstance(saved_file, dict) and saved_file.get("single_difficulty") == "extreme",
             "saved_single_side_white": isinstance(saved_file, dict) and saved_file.get("single_side") == "white",

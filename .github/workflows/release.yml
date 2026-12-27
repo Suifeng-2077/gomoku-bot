@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "要发布的标签（需已存在，例如 v0.2.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build archive and publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]]; then
+            echo "::error::发布标签必须以 v 加版本号开头，例如 v0.2.0；实际为：${tag}"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/${tag}^{commit}")" ]; then
+            echo "::error::检出的 HEAD 不是标签 ${tag} 指向的提交。"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Build source archive from tracked files
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # 标签触发时等价于：
+          # git archive --format=zip --prefix=gomoku-bot-${GITHUB_REF_NAME}/ -o dist/gomoku-bot-${GITHUB_REF_NAME}.zip HEAD
+          git archive --format=zip --prefix="gomoku-bot-${RELEASE_TAG}/" -o "dist/gomoku-bot-${RELEASE_TAG}.zip" HEAD
+          test -s "dist/gomoku-bot-${RELEASE_TAG}.zip"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ steps.release.outputs.commit }}
+          name: gomoku-bot ${{ steps.release.outputs.tag }}
+          files: |
+            dist/*.zip
+            install.bat
+          generate_release_notes: true
+          fail_on_unmatched_files: true

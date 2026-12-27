@@ -567,6 +567,27 @@ EVENT_DATA_AFTER_JS = r"""
 }
 """
 
+# Clicks the page's own "Play Again / Accept rematch" button.  Kept outside the
+# class so :meth:`GomokuSite.rematch` stays a thin, mockable polling wrapper.
+REMATCH_CLICK_JS = r"""
+() => {
+  const btn = document.querySelector('#online-play-again');
+  if (!btn) return {ok: false, reason: 'missing'};
+  const cs = getComputedStyle(btn);
+  const rect = btn.getBoundingClientRect();
+  if (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden'
+      || parseFloat(cs.opacity) === 0 || rect.width <= 0 || rect.height <= 0) {
+    return {ok: false, reason: 'hidden'};
+  }
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.classList.contains('disabled')) {
+    return {ok: false, reason: 'disabled', text: (btn.innerText || btn.textContent || '').trim()};
+  }
+  const text = (btn.innerText || btn.textContent || '').trim();
+  btn.click();
+  return {ok: true, text: text};
+}
+"""
+
 
 # ---------------------------------------------------------------------------
 # Pure helpers (no browser) -- unit-testable
@@ -1693,6 +1714,72 @@ class GomokuSite:
         return True
 
     # ------------------------------------------------------------- gameplay
+    def rematch(self, timeout: float = 30.0) -> bool:
+        """Click the ended-game "Play Again" button and wait for a new game.
+
+        The button lives inside ``.game-end-overlay``.  It is enabled when we
+        may request a new game (original label) and also when the opponent has
+        already invited us (label becomes "Accept rematch"); when it is
+        disabled, wait for it to become enabled.  Clicking is done in-page with
+        ``element.click()`` so the page's own ``requestRematch`` handler emits
+        the socket request.  Then poll :meth:`snapshot` until ``in_game`` is
+        True after the server's ``game-restart`` event (the hook has already
+        reset the move list and possibly swapped colours).
+
+        ``timeout`` bounds the whole wait (button ready + restart).  Returns
+        False and sets :attr:`last_error` on timeout or page failure.
+        """
+        self.last_error = None
+        if self._page is None:
+            self.last_error = "rematch: no page"
+            return False
+        try:
+            limit = max(0.0, float(timeout))
+        except (TypeError, ValueError):
+            limit = 30.0
+        deadline = time.monotonic() + limit
+        poll = float(getattr(self, "poll_interval", 0.05) or 0.05)
+        clicked = False
+        last_reason = "waiting for #online-play-again"
+        last_exc: Optional[Exception] = None
+        while True:
+            try:
+                if not clicked:
+                    res = self._page.evaluate(REMATCH_CLICK_JS)
+                    if isinstance(res, dict) and res.get("ok"):
+                        clicked = True
+                        self.log.info("rematch: clicked #online-play-again (%r)", res.get("text"))
+                    else:
+                        reason = res.get("reason") if isinstance(res, dict) else None
+                        last_reason = f"#online-play-again not ready: {reason or res!r}"
+                if clicked:
+                    snap = self.snapshot()
+                    if snap.get("in_game"):
+                        # Do not let the previous game's duplicate-click guard
+                        # reject the first move of the restarted game.
+                        self._last_click = None
+                        self.last_error = None
+                        self.log.info(
+                            "rematch: new game started (status=%s my_color=%s seq=%s)",
+                            snap.get("status"), snap.get("my_color"), snap.get("seq"),
+                        )
+                        return True
+                    last_reason = (
+                        "waiting for game restart after clicking #online-play-again "
+                        f"(status={snap.get('status')}, in_game={snap.get('in_game')})"
+                    )
+            except Exception as exc:  # transient navigation / execution-context errors
+                last_exc = exc
+                last_reason = "page error while requesting rematch"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll, remaining))
+        detail = f"; last page error: {last_exc!r}" if last_exc is not None else ""
+        self.last_error = f"rematch: timed out after {limit:.1f}s: {last_reason}{detail}"
+        self.log.warning("%s", self.last_error)
+        return False
+
     def click_cell(self, row: int, col: int) -> bool:
         """Trigger the page's own click handler on an empty intersection.
 

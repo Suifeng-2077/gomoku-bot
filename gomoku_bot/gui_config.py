@@ -27,6 +27,15 @@
   去首尾空白并转小写后校验。
 - single_side：单人模式先后手，允许 black/white，默认 black；
   去首尾空白并转小写后校验。
+
+P0 连续对局 / 账号配置（追加在原 14 个键之后，原键顺序不变，共 18 键）：
+- games：连续对局总局数，整数，默认 1，要求 >= 1（接受整数值字符串/浮点，拒绝 bool）。
+- auto_rematch：一局结束后是否自动再来一局，布尔，默认 True。接受 bool、0/1、
+  "true"/"false"/"1"/"0"/"yes"/"no"/"on"/"off"/"是"/"否" 等（忽略空白与大小写）。
+- stop_on_loss：输一局就停止连续对局，布尔，默认 False，接受规则同上。
+- profile：账号配置名（对应 profiles/<name> 这个 Chrome 用户数据目录），
+  字符串，默认 "browser_single"；去首尾空白后必须非空，只允许英文字母、数字、
+  下划线和连字符，长度 1~40。
 """
 
 from __future__ import annotations
@@ -39,6 +48,8 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+from .profiles import DEFAULT_PROFILE, MAX_PROFILE_NAME_LEN, is_valid_profile_name
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +72,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "invite": "",
     "single_difficulty": "extreme",
     "single_side": "black",
+    # ---- P0：连续对局 / 战绩 / 账号配置（追加在末尾，保持原 14 键顺序不变） ----
+    "games": 1,
+    "auto_rematch": True,
+    "stop_on_loss": False,
+    "profile": DEFAULT_PROFILE,
 }
 
 SINGLE_DIFFICULTIES = ("easy", "medium", "hard", "extreme")
 SINGLE_SIDES = ("black", "white")
 
-_INT_FIELDS = ("time_ms", "threads", "strength", "max_moves")
+_INT_FIELDS = ("time_ms", "threads", "strength", "max_moves", "games")
 _FLOAT_FIELDS = ("delay_min", "delay_max", "cf_wait")
+_BOOL_FIELDS = ("auto_rematch", "stop_on_loss")
 _TEXT_FIELDS = (
     "mode",
     "name",
@@ -75,7 +92,12 @@ _TEXT_FIELDS = (
     "invite",
     "single_difficulty",
     "single_side",
+    "profile",
 )
+
+# 布尔字段接受的文本写法（去首尾空白、转小写后比较）。
+_TRUE_WORDS = frozenset({"true", "1", "yes", "y", "t", "on", "是", "开", "启用"})
+_FALSE_WORDS = frozenset({"false", "0", "no", "n", "f", "off", "否", "关", "关闭", "禁用"})
 
 __all__ = [
     "ROOT",
@@ -161,6 +183,31 @@ def _to_seed(value: Any) -> int | None:
     return _to_int(value, "随机种子 delay_seed ")
 
 
+def _to_bool(value: Any, label: str) -> bool:
+    """把 value 规范化为 bool；失败抛带字段名的中文 ValueError。
+
+    接受：bool；int 0/1；文本 "true"/"false"/"1"/"0"/"yes"/"no"/"on"/"off"/
+    "y"/"n"/"t"/"f"/"是"/"否"/"开"/"关"/"启用"/"禁用"/"关闭"（忽略空白与大小写）。
+    其余一律拒绝（包括 int 2、float 1.0、None、空串、列表、字典）。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        raise ValueError(f"{label}必须是布尔值（true/false 或 1/0）")
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_WORDS:
+            return True
+        if text in _FALSE_WORDS:
+            return False
+        raise ValueError(f"{label}必须是布尔值（true/false 或 1/0）")
+    raise ValueError(f"{label}必须是布尔值（true/false 或 1/0）")
+
+
 # --------------------------------------------------------------------------- #
 # 单字段规范化
 # --------------------------------------------------------------------------- #
@@ -196,6 +243,27 @@ def _normalize_field(key: str, value: Any) -> Any:
                 "单人模式先后手 single_side 必须是 black 或 white"
             )
         return text
+    if key == "profile":
+        if not isinstance(value, str):
+            raise ValueError("账号配置 profile 必须是字符串")
+        text = value.strip()
+        if not text:
+            raise ValueError("账号配置 profile 不能为空")
+        if not is_valid_profile_name(text):
+            raise ValueError(
+                "账号配置 profile 不合法：只能包含英文字母、数字、下划线和连字符，"
+                f"长度 1 到 {MAX_PROFILE_NAME_LEN} 个字符，且不能包含路径分隔符、.. 或 Windows 保留名"
+            )
+        return text
+    if key == "auto_rematch":
+        return _to_bool(value, "自动再来一局 auto_rematch ")
+    if key == "stop_on_loss":
+        return _to_bool(value, "输一局就停 stop_on_loss ")
+    if key == "games":
+        number = _to_int(value, "连续局数 games ")
+        if number < 1:
+            raise ValueError("连续局数 games 必须大于等于 1")
+        return number
     if key == "delay_seed":
         return _to_seed(value)
     if key == "time_ms":
@@ -255,7 +323,10 @@ def validate_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
     0 <= delay_min <= delay_max；max_moves >= 1；cf_wait >= 0；
     delay_seed 为整数或 None（空白字符串按 None 处理）；
     single_difficulty 为 easy/medium/hard/extreme 之一（忽略首尾空白与大小写）；
-    single_side 为 black/white 之一（忽略首尾空白与大小写）。
+    single_side 为 black/white 之一（忽略首尾空白与大小写）；
+    games 为 >= 1 的整数；
+    auto_rematch / stop_on_loss 为布尔（接受 bool、0/1、true/false 等写法）；
+    profile 为去空白后非空、只含字母数字下划线连字符且长度 1~40 的字符串。
     """
     if not isinstance(cfg, Mapping):
         raise ValueError("配置必须是字典（dict）")
@@ -291,8 +362,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     - 顶层是 dict：与默认值合并，未知键忽略；逐字段校验，某个字段非法时
       只把该字段回退为默认值并记 warning，其他合法字段保留。若
       delay_min/delay_max 联合约束不成立，则这两个字段成对回退默认值。
-      single_difficulty/single_side 非法时同样只单独回退默认值
-      （extreme/black），不影响其他字段。
+       single_difficulty/single_side 非法时同样只单独回退默认值
+       （extreme/black），不影响其他字段。games/auto_rematch/stop_on_loss/profile
+       非法时也只单独回退各自的默认值（1/True/False/"browser_single"），
+       旧版本（14 键或更早）的配置文件读取后自动补齐这 4 个新键。
     """
     target = _resolve_path(path)
     try:

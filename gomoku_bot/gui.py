@@ -2,24 +2,45 @@
 
 Run:  python -m gomoku_bot.gui
 or double-click the launcher .bat in the project root.
+
+P0 功能（连续对局 / 战绩面板 / 账号配置管理）：
+- 设置区新增「连续局数」「自动再来一局」「输一局就停」「账号配置」与「清除登录」；
+- 棋盘下方新增「战绩」面板（来自 ``games/history.jsonl``，每局结束自动刷新，可重置）；
+- worker 用 :class:`gomoku_bot.session.SeriesRunner` 记录每局并决定是否续局：
+  browser-single 用 ``restart``；无浏览器私人房用 ``HeadlessClient.rematch``；
+  浏览器在线私人房用 ``GomokuSite.rematch``（缺失时安全中止续局）；公开匹配不续局；
+- ``main()`` 用本机回环端口独占绑定实现单实例；退出时释放。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
+import re
 import subprocess
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from .board import BLACK, EMPTY, WHITE
 from .controller import BotController
 from .gui_config import load_config, save_config, validate_config
 from .headless_site import HeadlessSite
+from .profiles import (
+    DEFAULT_PROFILE,
+    acquire_gui_lock,
+    clear_profile,
+    list_profiles,
+    profile_busy,
+    profile_path,
+    release_gui_lock,
+)
+from .session import SeriesRunner
+from .stats import DEFAULT_STATS_PATH, StatsStore
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,6 +55,101 @@ MODES = {
     "无浏览器·私人房开房": "host",
     "无浏览器·加入私人房": "join",
 }
+
+#: 账号配置被占用 / Chrome 启动异常时给用户看的中文提示。
+PROFILE_BUSY_MESSAGE = (
+    "Chrome 配置目录正被占用或已关闭：请先关闭其他机器人窗口/登录窗口，或换一个账号配置"
+)
+
+#: 各模式的「再来一局」方式。
+_SINGLE_MODE = "browser-single"
+_BROWSER_REMATCH_MODES = ("browser-host", "browser-join", "browser-selfplay")
+_HEADLESS_REMATCH_MODES = ("selfplay", "host", "join")
+_PUBLIC_MODES = ("public", "browser-public")
+
+
+# --------------------------------------------------------------------------- #
+# 纯函数：战绩文本 / 错误翻译
+# --------------------------------------------------------------------------- #
+def _shorten(text: str, limit: int = 200) -> str:
+    """把多行英文异常压成一行并截断，便于放进中文提示里当原始信息。"""
+    flat = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(flat) > limit:
+        return flat[: limit - 1] + "…"
+    return flat
+
+
+def format_stats_text(summary: Optional[Dict[str, Any]]) -> str:
+    """把 :meth:`StatsStore.summary` 的 dict 格式化成一行中文战绩文本。
+
+    示例::
+
+        共 12 局 | 胜 8 负 3 和 1 | 胜率 66.7% | 当前连胜 3 | 最佳 5 | 执黑 6-2 | 执白 2-1 | 平均 32.5 手 / 41.2s
+
+    * 胜率 = wins / (wins + losses + draws)，保留一位小数；
+    * streak > 0 显示「当前连胜 n」，< 0 显示「当前连败 n」，= 0 显示「当前连胜 0」；
+    * 执黑/执白为「胜-负」；
+    * 只有在 unknown > 0 时才追加「未知 n」（和棋已计入「和」）。
+    传入 None、缺键或类型异常时按 0 处理，绝不抛异常（面板不能因历史文件损坏而崩）。
+    """
+
+    def _int(value: Any) -> int:
+        if isinstance(value, bool):
+            return 0
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    def _float(value: Any) -> float:
+        if isinstance(value, bool):
+            return 0.0
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if number != number or number in (float("inf"), float("-inf")):
+            return 0.0
+        return number
+
+    data = summary if isinstance(summary, dict) else {}
+    total = _int(data.get("total", 0))
+    wins = _int(data.get("wins", 0))
+    losses = _int(data.get("losses", 0))
+    draws = _int(data.get("draws", 0))
+    unknown = _int(data.get("unknown", 0))
+    win_rate = _float(data.get("win_rate", 0.0))
+    streak = _int(data.get("streak", 0))
+    best = _int(data.get("best_streak", 0))
+    black = data.get("black") if isinstance(data.get("black"), dict) else {}
+    white = data.get("white") if isinstance(data.get("white"), dict) else {}
+    avg_moves = _float(data.get("avg_moves", 0.0))
+    avg_duration = _float(data.get("avg_duration_s", 0.0))
+
+    if streak > 0:
+        streak_text = f"当前连胜 {streak}"
+    elif streak < 0:
+        streak_text = f"当前连败 {-streak}"
+    else:
+        streak_text = "当前连胜 0"
+
+    parts = [
+        f"共 {total} 局",
+        f"胜 {wins} 负 {losses} 和 {draws}",
+    ]
+    if unknown > 0:
+        parts.append(f"未知 {unknown}")
+    parts.extend(
+        [
+            f"胜率 {win_rate * 100:.1f}%",
+            streak_text,
+            f"最佳 {best}",
+            f"执黑 {_int(black.get('wins', 0))}-{_int(black.get('losses', 0))}",
+            f"执白 {_int(white.get('wins', 0))}-{_int(white.get('losses', 0))}",
+            f"平均 {avg_moves:.1f} 手 / {avg_duration:.1f}s",
+        ]
+    )
+    return " | ".join(parts)
 
 
 class QueueHandler(logging.Handler):
@@ -60,8 +176,12 @@ class GomokuGui:
         self.worker: Optional[threading.Thread] = None
         self.running = False
         self._last_board_key: Any = None
+        self._current_game_idx = 0
+        self._series_total = 1
 
         self.cfg = load_config()
+        # 战绩存储：默认 games/history.jsonl（与 CLI 共用同一份历史）。
+        self.stats = StatsStore(DEFAULT_STATS_PATH)
         self._build_vars()
         self._build_ui()
         self._setup_logging()
@@ -90,6 +210,13 @@ class GomokuGui:
         self.v_side = tk.StringVar(value=str(cfg.get("single_side", "black")))
         self.v_invite = tk.StringVar(value=str(cfg.get("invite", "")))
         self.v_cf_wait = tk.StringVar(value=str(cfg.get("cf_wait", 45)))
+        # P0：连续对局 / 账号配置 / 战绩。
+        self.v_games = tk.StringVar(value=str(cfg.get("games", 1)))
+        self.v_auto_rematch = tk.BooleanVar(value=bool(cfg.get("auto_rematch", True)))
+        self.v_stop_on_loss = tk.BooleanVar(value=bool(cfg.get("stop_on_loss", False)))
+        profile = str(cfg.get("profile") or DEFAULT_PROFILE)
+        self.v_profile = tk.StringVar(value=profile)
+        self.v_stats_text = tk.StringVar(value=self._initial_stats_text())
         self.v_status = tk.StringVar(value="空闲")
 
     # -------------------------------------------------------------------- UI
@@ -136,11 +263,38 @@ class GomokuGui:
         ttk.Label(left, text="邀请链接").grid(row=r, column=0, sticky="w", pady=3)
         ttk.Entry(left, textvariable=self.v_invite, width=18).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
         ttk.Button(left, text="复制", width=5, command=self._copy_invite).grid(row=r, column=2, sticky="w", pady=3, padx=(4, 0))
+
+        # ---- P0：连续对局与账号配置 ----
+        r += 1
+        ttk.Label(left, text="连续局数").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Entry(left, textvariable=self.v_games, width=18).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
+        r += 1
+        ttk.Checkbutton(left, text="自动再来一局", variable=self.v_auto_rematch).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=2
+        )
+        r += 1
+        ttk.Checkbutton(left, text="输一局就停", variable=self.v_stop_on_loss).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=2
+        )
+        r += 1
+        ttk.Label(left, text="账号配置").grid(row=r, column=0, sticky="w", pady=3)
+        profile_values = list_profiles(ROOT)
+        current_profile = self.v_profile.get().strip()
+        if current_profile and current_profile not in profile_values:
+            profile_values = sorted(set(profile_values) | {current_profile})
+        self.profile_box = ttk.Combobox(left, textvariable=self.v_profile, values=profile_values,
+                                        state="readonly", width=16)
+        self.profile_box.grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
+        ttk.Button(left, text="清除登录", width=8, command=self._on_clear_profile).grid(
+            row=r, column=2, sticky="w", pady=3, padx=(4, 0)
+        )
+
         hint = (
             "提示：\n"
             "• 浏览器模式会弹出真实 Chrome 窗口，可在窗口里看棋盘和落子。\n"
             "• 遇到 Cloudflare 验证页，请在 Chrome 里手动点一下勾选框。\n"
-            "• 想用登录账号打人机：先点上方【登录账号】，在弹出的 Chrome 里登录一次并关闭窗口，再点开始。\n"
+            "• 想用登录账号打人机：先选好【账号配置】并点上方【登录账号】，在弹出的 Chrome 里登录一次并关闭窗口，再点开始。\n"
+            "• 连续局数 >1 且勾选【自动再来一局】时，一局结束后自动开下一局（公开匹配不续局）；勾选【输一局就停】则输棋后不再续局。\n"
             "• 延迟 min/max 是每手从轮到我到点击的总秒数范围，思考时间算在内。\n"
             "• 公开匹配会打真人，注意平台条款风险；自测/私人房不碰陌生人。"
         )
@@ -153,6 +307,14 @@ class GomokuGui:
         self.canvas = tk.Canvas(board_frame, width=420, height=420, bg="#dcb35c", highlightthickness=0)
         self.canvas.pack()
         self._draw_board(None)
+
+        stats_frame = ttk.LabelFrame(right, text="战绩", padding=(8, 4))
+        stats_frame.pack(fill="x", pady=(8, 0))
+        self.btn_reset_stats = ttk.Button(stats_frame, text="重置战绩", command=self._on_reset_stats)
+        self.btn_reset_stats.pack(side="right", padx=(8, 0))
+        self.lbl_stats = ttk.Label(stats_frame, textvariable=self.v_stats_text, justify="left", anchor="w",
+                                   foreground="#0b5394", wraplength=560)
+        self.lbl_stats.pack(side="left", fill="x", expand=True)
 
         log_frame = ttk.LabelFrame(right, text="日志", padding=6)
         log_frame.pack(fill="both", expand=True, pady=(8, 0))
@@ -232,6 +394,114 @@ class GomokuGui:
         except Exception as exc:
             self._log(f"复制失败：{exc}")
 
+    # --------------------------------------------------------------- stats
+    def _initial_stats_text(self) -> str:
+        """启动时从 StatsStore 读取历史战绩；历史文件损坏也不能让 GUI 起不来。"""
+        try:
+            return format_stats_text(self.stats.summary())
+        except Exception as exc:
+            logging.getLogger("gomoku_bot.gui").warning("读取战绩失败：%s", exc)
+            return f"战绩读取失败：{exc}"
+
+    def _refresh_stats_text(self) -> str:
+        """重新从磁盘汇总战绩并刷新面板，返回最新文本。"""
+        try:
+            text = format_stats_text(self.stats.summary())
+        except Exception as exc:
+            logging.getLogger("gomoku_bot.gui").warning("读取战绩失败：%s", exc)
+            text = f"战绩读取失败：{exc}"
+        try:
+            self.v_stats_text.set(text)
+        except Exception:
+            pass
+        return text
+
+    def _on_reset_stats(self) -> None:
+        if self.running:
+            self._log("正在运行中：请先点“停止”，再重置战绩")
+            return
+        try:
+            confirmed = messagebox.askyesno(
+                "重置战绩",
+                "确定要清空全部历史战绩吗？\n将删除 games/history.jsonl，操作无法恢复。",
+                parent=self.root,
+            )
+        except Exception:
+            confirmed = False
+        if not confirmed:
+            return
+        try:
+            self.stats.reset()
+        except Exception as exc:
+            messagebox.showerror("重置战绩失败", f"清空战绩失败：{exc}", parent=self.root)
+            self._log(f"重置战绩失败：{exc}")
+            return
+        text = self._refresh_stats_text()
+        self._log("战绩已重置：" + text)
+
+    # ------------------------------------------------------------- profiles
+    def _refresh_profiles(self) -> None:
+        """重新扫描 profiles/ 目录并刷新账号配置下拉框（保留当前选择）。"""
+        try:
+            current = (self.v_profile.get() or "").strip()
+        except Exception:
+            current = ""
+        values = list_profiles(ROOT)
+        if current and current not in values:
+            values = sorted(set(values) | {current})
+        try:
+            self.profile_box.configure(values=values)
+        except Exception:
+            pass
+
+    def _on_clear_profile(self) -> None:
+        """删除所选账号配置目录（Cookie/缓存），下次需要重新登录。"""
+        if self.running:
+            self._log("正在运行中：请先点“停止”，再清除登录")
+            return
+        name = (self.v_profile.get() or "").strip()
+        try:
+            path = profile_path(name, ROOT)
+        except ValueError as exc:
+            messagebox.showerror("账号配置", str(exc), parent=self.root)
+            return
+        try:
+            exists = path.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            self._log(f"账号配置“{name}”还没有登录数据（目录不存在），无需清除")
+            self._refresh_profiles()
+            return
+        if profile_busy(name, ROOT):
+            messagebox.showwarning(
+                "账号配置正被占用",
+                f"账号配置“{name}”正被 Chrome 占用：\n请先关闭使用它的 Chrome 窗口/机器人窗口，再清除登录。",
+                parent=self.root,
+            )
+            return
+        try:
+            confirmed = messagebox.askyesno(
+                "清除登录",
+                f"确定要清除账号配置“{name}”的全部登录数据吗？\n（Cookie、缓存都会删除，下次需要重新登录）",
+                parent=self.root,
+            )
+        except Exception:
+            confirmed = False
+        if not confirmed:
+            return
+        try:
+            removed = clear_profile(name, ROOT)
+        except (RuntimeError, ValueError) as exc:
+            messagebox.showerror("清除登录失败", str(exc), parent=self.root)
+            self._log(f"清除登录失败：{exc}")
+            return
+        self._refresh_profiles()
+        if removed:
+            self._log(f"已清除账号配置“{name}”的登录数据：请关闭可能残留的 Chrome 窗口，然后重新点【登录账号】登录。")
+        else:
+            self._log(f"账号配置“{name}”目录不存在，无需清除")
+
     # ------------------------------------------------------------- actions
     def _on_start(self) -> None:
         if self.running:
@@ -249,11 +519,19 @@ class GomokuGui:
         worker_cfg["mode"] = MODES[cfg["mode"]]
         self.stop_event.clear()
         self.running = True
+        self._current_game_idx = 0
+        self._series_total = int(cfg.get("games", 1) or 1)
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.v_status.set("运行中…")
         self._log("=" * 60)
         self._log(f"开始：{cfg['mode']}  昵称={cfg['name']}")
+        self._log(
+            f"连续对局：共 {cfg['games']} 局；自动再来一局={'开' if cfg.get('auto_rematch') else '关'}；"
+            f"输一局就停={'开' if cfg.get('stop_on_loss') else '关'}；"
+            f"账号配置={cfg.get('profile') or DEFAULT_PROFILE}"
+        )
+        self._refresh_stats_text()
         self.worker = threading.Thread(target=self._worker, args=(worker_cfg,), daemon=True)
         self.worker.start()
 
@@ -268,24 +546,45 @@ class GomokuGui:
         self.root.destroy()
 
     def _on_login(self) -> None:
-        """Open the bot's persistent Chrome profile so the user can log in once."""
+        """Open the selected account profile's persistent Chrome so the user can log in once."""
         if self.running:
             self._log("正在运行中：请先点“停止”，再打开登录窗口")
+            return
+        name = (self.v_profile.get() or "").strip() or DEFAULT_PROFILE
+        try:
+            profile = profile_path(name, ROOT)
+        except ValueError as exc:
+            messagebox.showerror("账号配置", str(exc), parent=self.root)
+            return
+        if profile_busy(name, ROOT):
+            self._log(f"账号配置“{name}”正被 Chrome 占用：请先关闭使用它的 Chrome/机器人窗口，或换一个账号配置。")
+            try:
+                messagebox.showwarning(
+                    "账号配置正被占用",
+                    f"账号配置“{name}”正被 Chrome 占用：\n请先关闭使用它的 Chrome 窗口/机器人窗口，或换一个账号配置。",
+                    parent=self.root,
+                )
+            except Exception:
+                pass
             return
         try:
             from .single_site import _default_executable
 
             exe = _default_executable() or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-            profile = ROOT / "profiles" / "browser_single"
             profile.mkdir(parents=True, exist_ok=True)
             subprocess.Popen(
                 [exe, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
                  "--new-window", "https://www.gomoku.com/zh-cn/single-player/"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            self._log("已打开登录窗口：请在 Chrome 右上角点“登录”，登录 gomoku.com 账号；登录成功后关闭该 Chrome 窗口，再点“开始”。以后会自动记住这个账号。")
+            self._refresh_profiles()
+            self._log(
+                f"已打开登录窗口（账号配置：{name}）：请在 Chrome 右上角点“登录”，登录 gomoku.com 账号；"
+                "登录成功后关闭该 Chrome 窗口，再点“开始”。以后会自动记住这个账号。"
+            )
         except Exception as exc:
-            self._log(f"打开登录窗口失败：{exc}")
+            friendly = self._friendly_error(exc, {"mode": _SINGLE_MODE, "profile": name})
+            self._log(f"打开登录窗口失败：{friendly}")
 
     def _read_config(self) -> Dict[str, Any]:
         def as_int(name: str, var: tk.StringVar) -> int:
@@ -317,6 +616,11 @@ class GomokuGui:
             "invite": self.v_invite.get().strip(),
             "single_difficulty": self.v_difficulty.get().strip(),
             "single_side": self.v_side.get().strip(),
+            # P0：连续对局 / 账号配置
+            "games": as_int("连续局数", self.v_games),
+            "auto_rematch": bool(self.v_auto_rematch.get()),
+            "stop_on_loss": bool(self.v_stop_on_loss.get()),
+            "profile": self.v_profile.get().strip(),
         }
         seed_txt = self.v_seed.get().strip()
         if seed_txt:
@@ -331,12 +635,101 @@ class GomokuGui:
             raise ValueError("加入私人房需要填写邀请链接")
         return cfg
 
+    # ------------------------------------------------------------- errors
+    def _friendly_error(self, exc: BaseException, cfg: Optional[Dict[str, Any]] = None) -> str:
+        """把英文 Playwright/Chrome 异常翻译成可操作的中文提示；其他错误原样返回。"""
+        raw = str(exc) or exc.__class__.__name__
+        low = raw.lower()
+        if raw.startswith(PROFILE_BUSY_MESSAGE):
+            return raw  # 已经翻译过（例如 _open_single_site 里先转了一次），不要重复套娃
+        busy_markers = (
+            "user data directory is already in use",
+            "processsingleton",
+            "singletonlock",
+            "failed to create a processsingleton",
+            "lockfile",
+            "already in use",
+            "already in use by another",
+        )
+        if any(marker in low for marker in busy_markers):
+            return f"{PROFILE_BUSY_MESSAGE}（原始信息：{_shorten(raw)}）"
+        mode = str((cfg or {}).get("mode") or "")
+        if mode.startswith("browser-"):
+            name = str((cfg or {}).get("profile") or DEFAULT_PROFILE)
+            try:
+                if profile_busy(name, ROOT):
+                    return f"{PROFILE_BUSY_MESSAGE}（原始信息：{_shorten(raw)}）"
+            except Exception:
+                pass
+        # 只有浏览器模式（或异常本身明显来自 Playwright/Chromium）才套浏览器类中文提示；
+        # 无浏览器协议（headless）的英文异常原样返回，避免张冠李戴。
+        browser_ctx = mode.startswith("browser-") or any(
+            marker in low for marker in ("playwright", "connect_over_cdp", "browsertype", "target page, context or browser")
+        )
+        closed_markers = (
+            "target page, context or browser has been closed",
+            "target closed",
+            "browser has been closed",
+            "browser closed",
+            "connection closed",
+            "has been closed",
+            "targetclosederror",
+        )
+        if browser_ctx and any(marker in low for marker in closed_markers):
+            return (
+                "Chrome 浏览器窗口已被关闭或启动失败：请重试，并在运行期间不要关闭弹出的 Chrome 窗口。"
+                f"（原始信息：{_shorten(raw)}）"
+            )
+        missing_markers = (
+            "executable doesn't exist",
+            "no such file or directory",
+            "cannot find the file",
+            "enoent",
+        )
+        if browser_ctx and any(marker in low for marker in missing_markers):
+            return (
+                "找不到 Chrome/Edge 浏览器：请先安装 Chrome，或确认浏览器可执行文件路径正确。"
+                f"（原始信息：{_shorten(raw)}）"
+            )
+        browser_markers = (
+            "playwright",
+            "connect_over_cdp",
+            "browsertype",
+            "locator.",
+            "page.",
+            "browser ",
+            "browsercontext",
+            "cdp",
+            "websocket",
+        )
+        if browser_ctx and any(marker in low for marker in browser_markers):
+            return (
+                "浏览器启动或运行失败（Chrome 可能未响应、配置目录被占用或网络异常）："
+                "请关闭残留的 Chrome 窗口后重试，或换一个账号配置。"
+                f"（原始信息：{_shorten(raw)}）"
+            )
+        return raw
+
     # -------------------------------------------------------------- worker
     def _worker(self, cfg: Dict[str, Any]) -> None:
         from .engine import RapfiEngine
 
+        logger = logging.getLogger("gomoku_bot.gui")
         mode = cfg["mode"]
         is_browser = mode.startswith("browser-")
+        max_games = int(cfg.get("games", 1) or 1)
+        auto_rematch = bool(cfg.get("auto_rematch", True))
+        store = StatsStore(DEFAULT_STATS_PATH)
+        runner = SeriesRunner(
+            max_games=max_games,
+            stop_on_loss=bool(cfg.get("stop_on_loss", False)),
+            store=store,
+            mode=mode,
+            name=cfg.get("name", ""),
+            opponent=cfg.get("opponent_name", ""),
+            difficulty=cfg.get("single_difficulty") if mode == _SINGLE_MODE else None,
+            should_stop=self.stop_event.is_set,
+        )
         engine = RapfiEngine(time_ms=cfg["time_ms"], threads=cfg["threads"], rule=0, strength=cfg["strength"])
         host = None
         guest = None
@@ -349,7 +742,7 @@ class GomokuGui:
                 if not browser_site.join_as_guest(cfg["name"]):
                     raise RuntimeError(f"浏览器无法进入公开队列：{browser_site.last_error}")
                 site_client = browser_site
-            elif mode == "browser-single":
+            elif mode == _SINGLE_MODE:
                 browser_site = self._open_single_site(cfg)
                 try:
                     ls = browser_site.login_state()
@@ -418,32 +811,73 @@ class GomokuGui:
                 raise RuntimeError(f"未知模式 {mode}")
 
             site_adapter = site_client if is_browser else HeadlessSite(site_client)
-            controller = BotController(
-                engine,
-                site_adapter,
-                time_ms=cfg["time_ms"],
-                poll_interval=0.08,
-                confirm_timeout=5.0,
-                start_timeout=300.0,
-                max_moves=cfg["max_moves"],
-                delay_min=cfg["delay_min"],
-                delay_max=cfg["delay_max"],
-                delay_mode="uniform",
-                delay_seed=cfg["delay_seed"],
-                log_path=str(ROOT / "logs" / f"events_gui_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"),
-                on_snapshot=lambda s: self.q.put(("snapshot", s)),
-                should_stop=self.stop_event.is_set,
-            )
-            result = controller.run()
-            final = None
-            try:
-                final = site_client.snapshot() if is_browser else site_client.state()
-            except Exception:
-                pass
-            self.q.put(("done", result.to_dict(), self._summary(result, final, is_browser)))
+
+            # ---- 连续对局循环：每局新建 BotController，用 SeriesRunner 记录/裁决 ----
+            series_ts = time.strftime("%Y%m%d_%H%M%S")
+            last_result: Any = None
+            last_final: Optional[Dict[str, Any]] = None
+            while True:
+                game_idx = runner.games_played + 1
+                if game_idx > max_games:
+                    break
+                self.q.put(("game_start", game_idx, max_games))
+                controller = BotController(
+                    engine,
+                    site_adapter,
+                    time_ms=cfg["time_ms"],
+                    poll_interval=0.08,
+                    confirm_timeout=5.0,
+                    start_timeout=300.0,
+                    max_moves=cfg["max_moves"],
+                    delay_min=cfg["delay_min"],
+                    delay_max=cfg["delay_max"],
+                    delay_mode="uniform",
+                    delay_seed=cfg["delay_seed"],
+                    log_path=str(ROOT / "logs" / f"events_gui_{series_ts}_g{game_idx}.jsonl"),
+                    on_snapshot=lambda s: self.q.put(("snapshot", s)),
+                    should_stop=self.stop_event.is_set,
+                )
+                result = controller.run()
+                last_result = result
+                final: Optional[Dict[str, Any]] = None
+                try:
+                    final = site_client.snapshot() if is_browser else site_client.state()
+                except Exception as snap_exc:
+                    logger.warning("读取对局结束状态失败（本局战绩可能记为 unknown）：%s", snap_exc)
+                last_final = final
+                rec = runner.record_game(result.to_dict(), final)
+                summary_text = format_stats_text(store.summary())
+                self.q.put(("game_done", rec.to_dict(), summary_text))
+
+                if not auto_rematch:
+                    if max_games > 1 and runner.should_continue(rec):
+                        logger.info("已关闭自动再来一局：第 %d/%d 局结束后停止（共打了 %d 局）", rec.index, max_games, runner.games_played)
+                    break
+                if not runner.should_continue(rec):
+                    if max_games > 1:
+                        if rec.status in ("error", "timeout", "stopped", "max_moves"):
+                            logger.info("第 %d 局状态为 %s（未正常下完），不自动续局", rec.index, rec.status)
+                        elif rec.result == "loss" and cfg.get("stop_on_loss"):
+                            logger.info("第 %d 局输了且已勾选【输一局就停】，连续对局结束", rec.index)
+                        elif self.stop_event.is_set():
+                            logger.info("已请求停止，连续对局结束")
+                    break
+                ok, reason = self._prepare_next_game(mode, browser_site, site_client, is_browser, cfg)
+                if not ok:
+                    if reason:
+                        logger.info("连续对局结束：%s", reason)
+                    break
+                logger.info("新一局已就绪：即将开始第 %d/%d 局", game_idx + 1, max_games)
+
+            if last_result is not None:
+                summary = self._summary(last_result, last_final, is_browser)
+                played = runner.games_played
+                if played or max_games > 1:
+                    summary += f"  |  第 {played}/{max_games} 局"
+                self.q.put(("done", last_result.to_dict(), summary))
         except Exception as exc:
             logging.getLogger("gomoku_bot.gui").exception("worker failed: %s", exc)
-            self.q.put(("error", str(exc)))
+            self.q.put(("error", self._friendly_error(exc, cfg)))
         finally:
             self.stop_event.set()
             if opponent_thread is not None:
@@ -465,6 +899,120 @@ class GomokuGui:
                 pass
             self.q.put(("finished",))
 
+    # --------------------------------------------------- next-game handoff
+    @staticmethod
+    def _headless_in_game(state: Any) -> bool:
+        """HeadlessClient.state() 是否表示新一局已经真正开始（未结束、棋盘活跃）。"""
+        if not isinstance(state, dict):
+            return False
+        return (
+            state.get("status") == "in_game"
+            and bool(state.get("gameActive"))
+            and not bool(state.get("ended"))
+        )
+
+    @staticmethod
+    def _safe_headless_state(client: Any) -> Dict[str, Any]:
+        try:
+            st = client.state()
+        except Exception:
+            return {}
+        return st if isinstance(st, dict) else {}
+
+    def _wait_headless_in_game(self, client: Any, timeout: float = 25.0) -> bool:
+        """轮询无浏览器客户端，直到新一局开始（in_game 且 gameActive 且未 ended）。"""
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            if self.stop_event.is_set():
+                return False
+            if self._headless_in_game(self._safe_headless_state(client)):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+
+    def _wait_snapshot_in_game(self, site: Any, timeout: float = 30.0) -> bool:
+        """轮询浏览器单人页快照，直到 in_game 为真（restart 成功后应立刻满足）。"""
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            if self.stop_event.is_set():
+                return False
+            try:
+                snap = site.snapshot()
+            except Exception:
+                snap = None
+            if isinstance(snap, dict) and snap.get("in_game"):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+
+    def _prepare_next_game(
+        self,
+        mode: str,
+        browser_site: Any,
+        site_client: Any,
+        is_browser: bool,
+        cfg: Dict[str, Any],
+    ) -> Tuple[bool, str]:
+        """在当前一局正常结束后为下一局做准备；返回 ``(是否就绪, 失败原因)``。"""
+        logger = logging.getLogger("gomoku_bot.gui")
+        if self.stop_event.is_set():
+            return False, ""
+        if mode == _SINGLE_MODE:
+            if browser_site is None:
+                return False, "浏览器单人会话已关闭，无法再来一局"
+            try:
+                ok = bool(browser_site.restart(difficulty=cfg["single_difficulty"], side=cfg["single_side"]))
+            except Exception as exc:
+                return False, f"调用人机页面重新开始失败：{_shorten(str(exc))}"
+            if not ok:
+                return False, f"人机页面无法重新开始：{getattr(browser_site, 'last_error', None)}"
+            if self._wait_snapshot_in_game(browser_site, timeout=30.0):
+                return True, ""
+            return False, f"等待人机新一局开始超时（30 秒）：{getattr(browser_site, 'last_error', None)}"
+        if mode in _BROWSER_REMATCH_MODES:
+            rematch = getattr(browser_site, "rematch", None) if browser_site is not None else None
+            if not callable(rematch):
+                return False, "当前浏览器站点适配器不支持自动再来一局（缺少 rematch 方法），请手动重新开始一局"
+            try:
+                ok = bool(rematch(timeout=30.0))
+            except TypeError:
+                try:
+                    ok = bool(rematch())
+                except Exception as exc:
+                    return False, f"调用页面“再来一局”失败：{_shorten(str(exc))}"
+            except Exception as exc:
+                return False, f"调用页面“再来一局”失败：{_shorten(str(exc))}"
+            if ok:
+                return True, ""
+            return False, (
+                f"再来一局未成功：{getattr(browser_site, 'last_error', None) or '对手可能拒绝了再来一局或等待超时'}"
+            )
+        if mode in _HEADLESS_REMATCH_MODES:
+            client = site_client
+            if client is None:
+                return False, "无浏览器连接已关闭，无法再来一局"
+            try:
+                res = client.rematch()
+            except Exception as exc:
+                return False, f"请求再来一局失败：{_shorten(str(exc))}"
+            res = res if isinstance(res, dict) else {}
+            if res.get("declined"):
+                return False, "对手拒绝了再来一局"
+            if not res.get("ok"):
+                # 对手可能已经先发起并已被服务器直接重开：先看当前是否已是新局。
+                if not self._headless_in_game(self._safe_headless_state(client)):
+                    return False, f"再来一局未成功：{res.get('message') or res.get('reason') or '未知原因'}"
+            # status=requested（已发出/接受请求，等服务器重开）或 started（已重开）都轮询到新局真正开始。
+            if self._wait_headless_in_game(client, timeout=25.0):
+                return True, ""
+            return False, "等待对手接受再来一局超时（25 秒）或已被拒绝"
+        if mode in _PUBLIC_MODES:
+            return False, "公开匹配不会自动续局：每局都需要重新排队匹配对手，请手动再点【开始】"
+        return False, f"当前模式 {mode} 不支持自动再来一局"
+
+    # ------------------------------------------------------- site factories
     def _make_headless(self, name: str, tag: str):
         from .headless import HeadlessClient
 
@@ -476,8 +1024,14 @@ class GomokuGui:
         from .site import GomokuSite
 
         profile = ROOT / "profiles" / profile_name
+        # 在线模式沿用各自固定的 Chrome 数据目录（browser_public / browser_host / browser_join_<昵称> ...）。
+        if profile_busy(profile_name, ROOT):
+            raise RuntimeError(PROFILE_BUSY_MESSAGE)
         site = GomokuSite(headless=False, user_data_dir=str(profile), mode="auto")
-        site.start()
+        try:
+            site.start()
+        except Exception as exc:
+            raise RuntimeError(self._friendly_error(exc, cfg)) from exc
         ok = site.open()
         if not ok:
             self.q.put(("log", f"浏览器页面未就绪：{site.last_error}；等待 Cloudflare（可在 Chrome 窗口里点勾选框）…"))
@@ -495,9 +1049,15 @@ class GomokuGui:
     def _open_single_site(self, cfg: Dict[str, Any]):
         from .single_site import SinglePlayerSite
 
-        profile = ROOT / "profiles" / "browser_single"
+        profile_name = str(cfg.get("profile") or DEFAULT_PROFILE)
+        profile = profile_path(profile_name, ROOT)
+        if profile_busy(profile_name, ROOT):
+            raise RuntimeError(PROFILE_BUSY_MESSAGE)
         site = SinglePlayerSite(headless=False, user_data_dir=str(profile), mode="auto")
-        site.start()
+        try:
+            site.start()
+        except Exception as exc:
+            raise RuntimeError(self._friendly_error(exc, cfg)) from exc
         ok = site.open()
         if not ok:
             self.q.put(("log", f"单人页面未就绪：{getattr(site, 'last_error', None)}；等待 Cloudflare（可在 Chrome 窗口里点勾选框）…"))
@@ -513,11 +1073,38 @@ class GomokuGui:
         return site
 
     def _scripted_opponent_loop(self, client: Any) -> None:
+        """脚本对手（自测模式里的第二个无浏览器客户端）。
+
+        - 轮到自己就按「天元优先、离中心最近」落子；
+        - 对局结束后不退出：若看到对手（房主/机器人）发起了再来一局
+          （``ended`` 且 ``rematchRequestedBy`` 非空），调用 ``client.rematch()`` 接受，
+          等服务器重开新局后继续下；
+        - 直到 GUI 的 ``stop_event`` 置位才退出。
+        """
+        logger = logging.getLogger("gomoku_bot.gui")
+        accepted_for: Any = None
         try:
             while not self.stop_event.is_set():
                 st = client.state()
                 if st.get("ended"):
-                    return
+                    by = st.get("rematchRequestedBy")
+                    if by and by != accepted_for:
+                        # 脚本对手自己从不主动请求，因此任何非空值都来自对手 → 接受。
+                        try:
+                            res = client.rematch()
+                            logger.info(
+                                "脚本对手已接受再来一局：%s",
+                                (res or {}).get("status") or (res or {}).get("message") or res,
+                            )
+                        except Exception as exc:
+                            logger.warning("脚本对手接受再来一局失败：%s", exc)
+                        accepted_for = by
+                        time.sleep(0.1)
+                        continue
+                    time.sleep(0.05)
+                    continue
+                # 新一局已经开始（或仍在进行）：允许下一次对局结束后再次接受请求。
+                accepted_for = None
                 if st.get("gameActive") and st.get("yourTurn"):
                     board = st.get("board")
                     occupied = {(r, c) for r in range(15) for c in range(15) if board[r][c] != EMPTY}
@@ -532,7 +1119,7 @@ class GomokuGui:
                     client.move(move[0], move[1])
                 time.sleep(0.05)
         except Exception as exc:
-            logging.getLogger("gomoku_bot.gui").warning("scripted opponent stopped: %s", exc)
+            logger.warning("scripted opponent stopped: %s", exc)
 
     def _summary(self, result: Any, final: Optional[Dict[str, Any]], is_browser: bool) -> str:
         winner = loser = rtype = None
@@ -561,6 +1148,15 @@ class GomokuGui:
                 kind = item[0]
                 if kind == "log":
                     self._log(item[1])
+                elif kind == "game_start":
+                    self._current_game_idx = int(item[1])
+                    self._series_total = int(item[2])
+                    self._log(f"—— 第 {self._current_game_idx}/{self._series_total} 局开始 ——")
+                    if not self.stop_event.is_set():
+                        if self._series_total > 1:
+                            self.v_status.set(f"运行中 · 第 {self._current_game_idx}/{self._series_total} 局")
+                        else:
+                            self.v_status.set("运行中…")
                 elif kind == "snapshot":
                     snap = item[1]
                     board = snap.get("board")
@@ -578,7 +1174,12 @@ class GomokuGui:
                     if snap.get("in_game") and not self.stop_event.is_set():
                         color = snap.get("my_color")
                         turn = "轮到我" if snap.get("my_turn") else "等对手"
-                        self.v_status.set(f"运行中 · 我={color} · {turn}")
+                        if self._series_total > 1:
+                            self.v_status.set(
+                                f"运行中 · 第 {self._current_game_idx}/{self._series_total} 局 · 我={color} · {turn}"
+                            )
+                        else:
+                            self.v_status.set(f"运行中 · 我={color} · {turn}")
                 elif kind == "invite":
                     if item[1]:
                         self.v_invite.set(item[1])
@@ -588,12 +1189,38 @@ class GomokuGui:
                             self._log("邀请链接已自动复制到剪贴板")
                         except Exception:
                             pass
+                elif kind == "game_done":
+                    rec = item[1] if isinstance(item[1], dict) else {}
+                    try:
+                        self.v_stats_text.set(str(item[2]))
+                    except Exception:
+                        pass
+                    try:
+                        self._log("GAME " + json.dumps(rec, ensure_ascii=False))
+                        self._log(
+                            "第 {idx} 局战绩：结果={result} 状态={status} 我={color} 胜者={winner} 负者={loser} "
+                            "手数={moves} 点击={clicked} 耗时={dur}s".format(
+                                idx=rec.get("index"),
+                                result=rec.get("result"),
+                                status=rec.get("status"),
+                                color=rec.get("my_color"),
+                                winner=rec.get("winner"),
+                                loser=rec.get("loser"),
+                                moves=rec.get("moves"),
+                                clicked=rec.get("moves_clicked"),
+                                dur=rec.get("duration_s"),
+                            )
+                        )
+                    except Exception:
+                        pass
+                    self._log("战绩：" + str(item[2]))
                 elif kind == "done":
                     self._log("RESULT " + str(item[1]))
                     self.v_status.set("已结束：" + str(item[2]))
+                    self._refresh_stats_text()
                 elif kind == "error":
                     self._log("ERROR " + str(item[1]))
-                    self.v_status.set("出错：" + str(item[1])[:60])
+                    self.v_status.set("出错：" + str(item[1])[:80])
                 elif kind == "finished":
                     self.running = False
                     self.btn_start.configure(state="normal")
@@ -604,15 +1231,34 @@ class GomokuGui:
 
 
 def main() -> None:
-    root = tk.Tk()
+    lock = acquire_gui_lock()
+    if lock is None:
+        # 已有实例在运行：弹中文提示后直接退出，不再创建第二个窗口。
+        try:
+            hint_root = tk.Tk()
+            hint_root.withdraw()
+            messagebox.showinfo(
+                "五子棋机器人",
+                "已经有一个窗口在运行了：请先关闭已打开的机器人窗口，再重新启动。\n"
+                "（如果刚才异常退出，请稍等几秒后重试。）",
+                parent=hint_root,
+            )
+            hint_root.destroy()
+        except Exception:
+            print("五子棋机器人：已经有一个窗口在运行了")
+        return
     try:
-        style = ttk.Style(root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-    except Exception:
-        pass
-    GomokuGui(root)
-    root.mainloop()
+        root = tk.Tk()
+        try:
+            style = ttk.Style(root)
+            if "vista" in style.theme_names():
+                style.theme_use("vista")
+        except Exception:
+            pass
+        GomokuGui(root)
+        root.mainloop()
+    finally:
+        release_gui_lock(lock)
 
 
 if __name__ == "__main__":

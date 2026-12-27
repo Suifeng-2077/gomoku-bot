@@ -24,13 +24,23 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .board import EMPTY
 from .controller import BotController
 from .headless_site import HeadlessSite
+from .session import GameRecord, SeriesRunner
+from .stats import DEFAULT_STATS_PATH, StatsStore, normalize_result
 
 ROOT = Path(__file__).resolve().parent.parent
+
+_REMATCH_POLL_S = 0.1
+_SINGLE_RESTART_TIMEOUT_S = 30.0
+_HEADLESS_REMATCH_TIMEOUT_S = 25.0
+_BROWSER_REMATCH_TIMEOUT_S = 30.0
+_HEADLESS_REMATCH_MODES = frozenset({"selfplay", "host", "join"})
+_BROWSER_ONLINE_REMATCH_MODES = frozenset({"browser-selfplay", "browser-host", "browser-join"})
+_NO_REMATCH_MODES = frozenset({"public", "browser-public"})
 
 
 def _setup_logging(log_dir: Path, verbose: bool) -> Path:
@@ -149,22 +159,354 @@ def _first_empty(board, prefer_center: bool = True):
     return None
 
 
-def _scripted_opponent_loop(client, stop: threading.Event, delay: float = 0.03) -> None:
-    """A deliberately weak opponent: first empty cell nearest the center."""
+def _scripted_opponent_loop(
+    client,
+    stop: threading.Event,
+    delay: float = 0.03,
+    own_name: Optional[str] = None,
+) -> None:
+    """A deliberately weak opponent that also accepts rematch invitations.
+
+    On the browser-free protocol a rematch needs both sides to agree:
+    ``rematch-requested`` sets ``state()["rematchRequestedBy"]`` to the
+    requester's nickname and the other client emits ``rematch`` to accept.
+    When the requester is not this scripted client, call ``client.rematch()``
+    to accept, then keep playing as soon as ``gameActive``/``yourTurn`` are
+    true again.  The thread only ends when ``stop`` is set (or the bridge
+    fails), because it must survive any number of restarted games.
+    """
+    log = logging.getLogger("gomoku_bot.opponent")
+    own = own_name if own_name is not None else getattr(client, "nickname", None)
+    last_accept_marker: Optional[Tuple[Any, str]] = None
+    last_accept_at = 0.0
     try:
         while not stop.is_set():
             st = client.state()
             if st.get("ended"):
-                return
+                requester = st.get("rematchRequestedBy")
+                if requester:
+                    identities = [own, getattr(client, "nickname", None), getattr(client, "socketId", None)]
+                    req_text = str(requester).strip().casefold()
+                    is_own_request = any(
+                        isinstance(name, str) and name.strip() and name.strip().casefold() == req_text
+                        for name in identities
+                    )
+                    if not is_own_request:
+                        marker = (st.get("gameId"), str(requester))
+                        now = time.monotonic()
+                        # Retry a failed accept at most once a second; never spam
+                        # the request while a previous accept is still settling.
+                        if marker != last_accept_marker or (now - last_accept_at) >= 1.0:
+                            last_accept_marker = marker
+                            last_accept_at = now
+                            try:
+                                res = client.rematch()
+                                status = res.get("status") if isinstance(res, dict) else res
+                                log.info("scripted opponent accepted rematch: %s", status)
+                            except Exception as exc:
+                                log.warning("scripted opponent rematch failed: %s", exc)
+                time.sleep(delay)
+                continue
             if st.get("gameActive") and st.get("yourTurn"):
                 board = st.get("board")
                 move = _first_empty(board) if board else (7, 7)
-                if move is None:
-                    return
-                client.move(move[0], move[1])
+                if move is not None:
+                    client.move(move[0], move[1])
             time.sleep(delay)
     except Exception as exc:  # surfaced in the main log by the caller
-        logging.getLogger("gomoku_bot.opponent").warning("scripted opponent stopped: %s", exc)
+        log.warning("scripted opponent stopped: %s", exc)
+
+
+def _make_stats_store(args: argparse.Namespace) -> Optional[StatsStore]:
+    """Build the history store for this invocation (``None`` with --no-stats)."""
+    if bool(getattr(args, "no_stats", False)):
+        return None
+    raw_path = getattr(args, "stats_path", None)
+    path = Path(raw_path) if raw_path else DEFAULT_STATS_PATH
+    return StatsStore(path)
+
+
+def _make_series_runner(
+    args: argparse.Namespace, mode: str, store: Optional[StatsStore]
+) -> SeriesRunner:
+    opponent = ""
+    if mode in ("selfplay", "browser-selfplay"):
+        opponent = str(getattr(args, "opponent_name", "") or "")
+    difficulty = getattr(args, "difficulty", None) if mode == "browser-single" else None
+    return SeriesRunner(
+        max_games=int(getattr(args, "games", 1) or 1),
+        stop_on_loss=bool(getattr(args, "stop_on_loss", False)),
+        store=store,
+        mode=mode,
+        name=str(getattr(args, "name", "") or ""),
+        opponent=opponent,
+        difficulty=difficulty,
+    )
+
+
+def _poll_until(
+    predicate: Callable[[], Any],
+    timeout: float,
+    poll: Optional[float] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Poll ``predicate`` until truthy or ``timeout`` expires.
+
+    Exceptions are treated as "not ready yet" so transient page/bridge errors
+    during a restart do not abort the whole wait.  Returns ``(ready, detail)``;
+    ``detail`` describes the last error/timeout when not ready.
+    """
+    interval = _REMATCH_POLL_S if poll is None else float(poll)
+    limit = max(0.0, float(timeout))
+    deadline = time.monotonic() + limit
+    last_exc: Optional[Exception] = None
+    while True:
+        try:
+            if predicate():
+                return True, None
+            last_exc = None
+        except Exception as exc:
+            last_exc = exc
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if last_exc is not None:
+                return False, f"last error: {last_exc!r}"
+            return False, f"condition not met within {limit:.1f}s"
+        time.sleep(min(max(interval, 0.001), remaining))
+
+
+def _headless_state_in_game(st: Any) -> bool:
+    """True only once the server has restarted a fresh, active headless game."""
+    return (
+        isinstance(st, dict)
+        and st.get("status") == "in_game"
+        and bool(st.get("gameActive"))
+        and not bool(st.get("ended"))
+    )
+
+
+def _request_browser_single_rematch(
+    browser_site: Any, args: argparse.Namespace
+) -> Tuple[bool, Optional[str], bool]:
+    """Start the next single-player game via SinglePlayerSite.restart()."""
+    if browser_site is None:
+        return False, "single-player browser site is not available", True
+    difficulty = getattr(args, "difficulty", None) or "extreme"
+    side = getattr(args, "side", None) or "black"
+    try:
+        ok = browser_site.restart(difficulty=difficulty, side=side)
+    except Exception as exc:
+        return False, f"restart raised {exc!r}", True
+    if not ok:
+        reason = getattr(browser_site, "last_error", None) or "restart returned False"
+        return False, f"single-player restart failed: {reason}", True
+
+    def _in_game() -> bool:
+        snap = browser_site.snapshot()
+        return isinstance(snap, dict) and bool(snap.get("in_game"))
+
+    ready, detail = _poll_until(_in_game, _SINGLE_RESTART_TIMEOUT_S)
+    if not ready:
+        return False, f"single-player game did not become in_game: {detail}", True
+    return True, None, True
+
+
+def _request_headless_rematch(
+    host: Any,
+) -> Tuple[bool, Optional[str], bool]:
+    """Ask/accept a rematch on the browser-free protocol and wait for in_game."""
+    if host is None:
+        return False, "headless client is not available", True
+    try:
+        res = host.rematch()
+    except Exception as exc:
+        return False, f"rematch raised {exc!r}", True
+    rejected = (isinstance(res, dict) and res.get("ok") is False) or res is False
+    if rejected:
+        # The opponent may have requested/restarted first: our emit can then be
+        # rejected as "not_ended" because the client is already in the new game.
+        # That race is success, not a rematch failure.
+        try:
+            if _headless_state_in_game(host.state()):
+                return True, None, True
+        except Exception:
+            pass
+        reason = (res.get("reason") or res.get("error") or res) if isinstance(res, dict) else "rematch returned False"
+        message = res.get("message") if isinstance(res, dict) else None
+        detail = f"{reason}: {message}" if reason and message and str(message) not in str(reason) else str(reason)
+        return False, f"rematch failed: {detail}", True
+    ready, detail = _poll_until(
+        lambda: _headless_state_in_game(host.state()),
+        _HEADLESS_REMATCH_TIMEOUT_S,
+    )
+    if not ready:
+        status = res.get("status") if isinstance(res, dict) else None
+        return False, f"rematch did not restart the game (response status={status!r}): {detail}", True
+    return True, None, True
+
+
+def _request_browser_online_rematch(
+    browser_site: Any,
+) -> Tuple[bool, Optional[str], bool]:
+    """Click Play Again / Accept rematch on the online-battle page."""
+    if browser_site is None:
+        return False, "browser site is not available", True
+    try:
+        ok = browser_site.rematch(timeout=_BROWSER_REMATCH_TIMEOUT_S)
+    except Exception as exc:
+        return False, f"browser rematch raised {exc!r}", True
+    if not ok:
+        reason = getattr(browser_site, "last_error", None) or "rematch returned False"
+        return False, f"browser rematch failed: {reason}", True
+    return True, None, True
+
+
+def _request_rematch(
+    mode: str,
+    args: argparse.Namespace,
+    browser_site: Any,
+    host: Any,
+) -> Tuple[bool, Optional[str], bool]:
+    """Dispatch auto-rematch by mode.
+
+    Returns ``(started, reason, attempted)``.  ``attempted=False`` means the
+    mode intentionally has no automatic continuation (public matchmaking or an
+    unsupported mode), which ends the loop gracefully instead of as an error.
+    """
+    if mode == "browser-single":
+        return _request_browser_single_rematch(browser_site, args)
+    if mode in _HEADLESS_REMATCH_MODES:
+        return _request_headless_rematch(host)
+    if mode in _BROWSER_ONLINE_REMATCH_MODES:
+        return _request_browser_online_rematch(browser_site)
+    if mode in _NO_REMATCH_MODES:
+        return False, f"{mode} mode does not auto-rematch; requeue manually", False
+    return False, f"mode {mode!r} does not support automatic rematch", False
+
+
+def _legacy_result_out(
+    run_dict: Dict[str, Any], final_state: Optional[Dict[str, Any]], is_browser: bool
+) -> Dict[str, Any]:
+    """Keep the historical RESULT=<json> payload, including final_state."""
+    out: Dict[str, Any] = dict(run_dict)
+    out["reason"] = out.get("reason") or ""
+    if not isinstance(final_state, dict):
+        return out
+    try:
+        res_obj = (
+            (final_state.get("end_info") or final_state.get("result"))
+            if is_browser
+            else final_state.get("result")
+        )
+        if isinstance(res_obj, dict):
+            res_obj = {k: res_obj.get(k) for k in ("outcome", "winner", "loser", "type", "reason")}
+        out["final_state"] = {
+            "status": final_state.get("status"),
+            "result": res_obj,
+            "moveNumber": (
+                final_state.get("moveNumber")
+                if not is_browser
+                else len(final_state.get("moves") or [])
+            ),
+            "yourColor": final_state.get("yourColor") if not is_browser else final_state.get("my_color"),
+            "ended": final_state.get("ended") if not is_browser else (final_state.get("status") == "ended"),
+            "gameActive": final_state.get("gameActive") if not is_browser else bool(final_state.get("in_game")),
+        }
+    except Exception:
+        pass
+    return out
+
+
+def _read_final_state(site_client: Any, is_browser: bool) -> Optional[Dict[str, Any]]:
+    try:
+        raw = site_client.snapshot() if is_browser else site_client.state()
+    except Exception as exc:
+        logging.getLogger("gomoku_bot").warning("could not read adapter final state: %r", exc)
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _play_series(
+    args: argparse.Namespace,
+    mode: str,
+    *,
+    engine: Any,
+    site_client: Any,
+    site_adapter: Any,
+    browser_site: Any,
+    runner: SeriesRunner,
+    log_dir: Path,
+    is_browser: bool,
+    stamp: str,
+) -> int:
+    """Play up to ``runner.max_games`` games, rematching between finished ones.
+
+    One fresh :class:`BotController` and one fresh per-game event log
+    (``events_<mode>_<stamp>_g<index>.jsonl``) are created for every game.
+    Prints ``GAME=`` per game, then ``SUMMARY=``, ``GAMES=`` and the final
+    game's historical ``RESULT=`` line.  Returns 0 when every played game
+    finished as ``ended``/``max_moves`` and any attempted rematch succeeded;
+    game error/timeout/stopped or a failed rematch returns 1.
+    """
+    log = logging.getLogger("gomoku_bot")
+    records_out: List[Dict[str, Any]] = []
+    final_out: Optional[Dict[str, Any]] = None
+    had_bad_status = False
+    rematch_failed = False
+    auto_rematch = bool(getattr(args, "auto_rematch", True))
+
+    while True:
+        game_no = runner.games_played + 1
+        event_path = log_dir / f"events_{mode}_{stamp}_g{game_no}.jsonl"
+        controller = BotController(
+            engine,
+            site_adapter,
+            time_ms=args.time_ms,
+            poll_interval=args.poll_interval,
+            confirm_timeout=args.confirm_timeout,
+            start_timeout=args.start_timeout,
+            max_moves=args.max_moves,
+            dry_run=args.dry_run,
+            click_delay=args.click_delay,
+            delay_min=args.delay_min,
+            delay_max=args.delay_max,
+            delay_mode=args.delay_mode,
+            delay_seed=args.delay_seed,
+            log_path=str(event_path),
+        )
+        result = controller.run()
+        result_dict = result.to_dict()
+        final_state = _read_final_state(site_client, is_browser)
+        rec: GameRecord = runner.record_game(result_dict, final_state)
+        rec_out = rec.to_dict()
+        records_out.append(rec_out)
+        print("GAME=" + json.dumps(rec_out, ensure_ascii=False), flush=True)
+        final_out = _legacy_result_out(result_dict, final_state, is_browser)
+        if rec.status not in ("ended", "max_moves"):
+            had_bad_status = True
+
+        if not runner.should_continue(rec):
+            break
+        if not auto_rematch:
+            log.info("auto-rematch disabled; ending series after game %d", rec.index)
+            break
+        started, reason, attempted = _request_rematch(mode, args, browser_site, site_client)
+        if not started:
+            if attempted:
+                print("REMATCH_ERROR=" + str(reason), flush=True)
+                log.warning("rematch failed after game %d: %s", rec.index, reason)
+                rematch_failed = True
+            else:
+                print("REMATCH_SKIPPED=" + str(reason), flush=True)
+                log.info("auto-rematch skipped after game %d: %s", rec.index, reason)
+            break
+        log.info("rematch accepted; starting game %d/%d", runner.games_played + 1, runner.max_games)
+
+    summary = runner.summary()
+    print("SUMMARY=" + json.dumps(summary, ensure_ascii=False), flush=True)
+    print("GAMES=" + json.dumps(records_out, ensure_ascii=False), flush=True)
+    if final_out is not None:
+        print("RESULT=" + json.dumps(final_out, ensure_ascii=False), flush=True)
+    return 1 if (had_bad_status or rematch_failed) else 0
 
 
 def _run(args: argparse.Namespace, mode: str) -> int:
@@ -172,6 +514,8 @@ def _run(args: argparse.Namespace, mode: str) -> int:
     log_path = _setup_logging(log_dir, args.verbose)
     logging.getLogger("gomoku_bot").info("mode=%s log=%s", mode, log_path)
 
+    store = _make_stats_store(args)
+    runner = _make_series_runner(args, mode, store)
     engine = _make_engine(args)
     host = None
     guest = None
@@ -188,7 +532,11 @@ def _run(args: argparse.Namespace, mode: str) -> int:
             guest = _make_client(args.opponent_name, log_dir, "opponent")
             joined = guest.join_room(invite_url=invite, nickname=args.opponent_name)
             logging.getLogger("gomoku_bot").info("scripted opponent joined: color=%s", joined.get("yourColor"))
-            opponent_thread = threading.Thread(target=_scripted_opponent_loop, args=(guest, stop), daemon=True)
+            opponent_thread = threading.Thread(
+                target=_scripted_opponent_loop,
+                args=(guest, stop, 0.03, args.opponent_name),
+                daemon=True,
+            )
             opponent_thread.start()
             site_client = host
         elif mode == "browser-selfplay":
@@ -201,7 +549,11 @@ def _run(args: argparse.Namespace, mode: str) -> int:
             guest = _make_client(args.opponent_name, log_dir, "opponent")
             joined = guest.join_room(invite_url=invite, nickname=args.opponent_name)
             logging.getLogger("gomoku_bot").info("scripted opponent joined: color=%s", joined.get("yourColor"))
-            opponent_thread = threading.Thread(target=_scripted_opponent_loop, args=(guest, stop), daemon=True)
+            opponent_thread = threading.Thread(
+                target=_scripted_opponent_loop,
+                args=(guest, stop, 0.03, args.opponent_name),
+                daemon=True,
+            )
             opponent_thread.start()
             site_client = browser_site
         elif mode == "browser-host":
@@ -272,42 +624,19 @@ def _run(args: argparse.Namespace, mode: str) -> int:
 
         is_browser = mode.startswith("browser-")
         site_adapter = site_client if is_browser else HeadlessSite(site_client)
-        controller = BotController(
-            engine,
-            site_adapter,
-            time_ms=args.time_ms,
-            poll_interval=args.poll_interval,
-            confirm_timeout=args.confirm_timeout,
-            start_timeout=args.start_timeout,
-            max_moves=args.max_moves,
-            dry_run=args.dry_run,
-            click_delay=args.click_delay,
-            delay_min=args.delay_min,
-            delay_max=args.delay_max,
-            delay_mode=args.delay_mode,
-            delay_seed=args.delay_seed,
-            log_path=str(log_dir / f"events_{mode}_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"),
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return _play_series(
+            args,
+            mode,
+            engine=engine,
+            site_client=site_client,
+            site_adapter=site_adapter,
+            browser_site=browser_site,
+            runner=runner,
+            log_dir=log_dir,
+            is_browser=is_browser,
+            stamp=stamp,
         )
-        result = controller.run()
-        try:
-            final = site_client.snapshot() if is_browser else site_client.state()
-            result.reason = result.reason or ""
-            out: Dict[str, Any] = result.to_dict()
-            res_obj = (final.get("end_info") or final.get("result")) if is_browser else final.get("result")
-            if isinstance(res_obj, dict):
-                res_obj = {k: res_obj.get(k) for k in ("outcome", "winner", "loser", "type", "reason")}
-            out["final_state"] = {
-                "status": final.get("status"),
-                "result": res_obj,
-                "moveNumber": final.get("moveNumber") if not is_browser else len(final.get("moves") or []),
-                "yourColor": final.get("yourColor") if not is_browser else final.get("my_color"),
-                "ended": final.get("ended") if not is_browser else (final.get("status") == "ended"),
-                "gameActive": final.get("gameActive") if not is_browser else bool(final.get("in_game")),
-            }
-        except Exception:
-            out = result.to_dict()
-        print("RESULT=" + json.dumps(out, ensure_ascii=False), flush=True)
-        return 0 if result.status in ("ended", "max_moves") else 1
     finally:
         stop.set()
         if opponent_thread is not None:
@@ -327,6 +656,16 @@ def _run(args: argparse.Namespace, mode: str) -> int:
             engine.close()
         except Exception:
             pass
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("--games must be >= 1")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -350,6 +689,20 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--dry-run", action="store_true", help="only print engine suggestions, never move")
     common.add_argument("--log-dir", default=None)
     common.add_argument("--verbose", action="store_true")
+    common.add_argument("--games", type=_positive_int, default=1, help="total games to play in this series (default: 1)")
+    common.add_argument(
+        "--auto-rematch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="automatically ask/accept a rematch when --games > 1 (default: enabled)",
+    )
+    common.add_argument("--stop-on-loss", action="store_true", help="stop the series after the first recorded loss")
+    common.add_argument(
+        "--stats-path",
+        default=None,
+        help="JSONL history file for game statistics (default: games/history.jsonl)",
+    )
+    common.add_argument("--no-stats", action="store_true", help="do not read or write the persistent stats history")
 
     sp = sub.add_parser("host", parents=[common], help="create private room and wait for an opponent")
     sp.set_defaults(func=lambda a: _run(a, "host"))
@@ -389,7 +742,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("已中断（Ctrl+C）", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        # Network / room-level protocol errors should read as one friendly line
+        # instead of a full traceback (e.g. Cloudflare blocking the WebSocket).
+        try:
+            from .headless import HeadlessError
+
+            is_headless_error = isinstance(exc, HeadlessError)
+        except Exception:
+            is_headless_error = False
+        if is_headless_error:
+            print(f"ERROR: gomoku.com 连接/协议失败：{exc}", file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":
