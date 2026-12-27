@@ -1,0 +1,25 @@
+# Local runtime state, browser profiles and secrets (cookies / login tokens)
+profiles/
+logs/
+engines/
+gui_config.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Local QA / build artifacts
+*.7z
+*.lnk
+*.sqlite
+*.db
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

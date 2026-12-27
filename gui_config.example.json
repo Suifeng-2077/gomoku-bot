@@ -1,0 +1,16 @@
+{
+  "mode": "浏览器·单人人机对战",
+  "name": "MyBot",
+  "opponent_name": "Dummy",
+  "time_ms": 1500,
+  "threads": 4,
+  "strength": 100,
+  "delay_min": 0.8,
+  "delay_max": 2.5,
+  "delay_seed": 42,
+  "max_moves": 100,
+  "cf_wait": 45.0,
+  "invite": "",
+  "single_difficulty": "extreme",
+  "single_side": "black"
+}

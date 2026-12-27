@@ -1,0 +1,399 @@
+"""GUI 配置的默认值、校验与持久化。
+
+对外接口：
+- ``DEFAULT_CONFIG``：全部已知配置项及其默认值。
+- ``validate_config(cfg)``：校验并规范化配置，返回包含全部已知键的新 dict；
+  缺省键补默认值，未知键忽略，不修改传入对象。非法值抛中文 ``ValueError``。
+- ``load_config(path=None)``：读取配置，默认 ``ROOT/gui_config.json``。
+- ``save_config(cfg, path=None)``：校验后以 UTF-8 JSON 原子写入，返回目标 ``Path``。
+
+容错策略（load_config）：
+1. 文件不存在、无法读取/解码、JSON 损坏或顶层不是 JSON 对象（dict）时，
+   整体回退为 ``DEFAULT_CONFIG`` 的独立副本，不抛异常。
+2. 顶层是 dict 时按字段合并：合法字段保留并规范化，缺失字段补默认值，
+   未知字段忽略；某个字段非法时只把该字段回退到默认值，其他合法字段保留。
+3. ``delay_min``/``delay_max`` 除各自校验外还有联合约束
+   ``0 <= delay_min <= delay_max``。若合并后联合约束不成立，则这两个字段
+   成对回退为默认值（0.8 / 2.5），其他字段仍保留。
+
+数值规范：
+- 整数字段：time_ms、threads、strength、max_moves；接受 int、整数值 float
+  和数字字符串（如 "1500"、"1500.0"），拒绝 bool。
+- 浮点字段：delay_min、delay_max、cf_wait；接受数字和数字字符串，统一转 float，
+  拒绝 bool、NaN 与无穷大。
+- delay_seed：接受整数（含数字字符串、整数值 float）、None；空白字符串按 None
+  处理，表示不固定随机种子。
+- single_difficulty：单人模式难度，允许 easy/medium/hard/extreme，默认 extreme；
+  去首尾空白并转小写后校验。
+- single_side：单人模式先后手，允许 black/white，默认 black；
+  去首尾空白并转小写后校验。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = ROOT / "gui_config.json"
+
+# 键的顺序同时也是 validate_config 输出与 JSON 落盘的顺序。
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "浏览器·公开匹配（游客）",
+    "name": "MyBot",
+    "opponent_name": "Dummy",
+    "time_ms": 1500,
+    "threads": 2,
+    "strength": 100,
+    "delay_min": 0.8,
+    "delay_max": 2.5,
+    "delay_seed": 42,
+    "max_moves": 100,
+    "cf_wait": 45,
+    "invite": "",
+    "single_difficulty": "extreme",
+    "single_side": "black",
+}
+
+SINGLE_DIFFICULTIES = ("easy", "medium", "hard", "extreme")
+SINGLE_SIDES = ("black", "white")
+
+_INT_FIELDS = ("time_ms", "threads", "strength", "max_moves")
+_FLOAT_FIELDS = ("delay_min", "delay_max", "cf_wait")
+_TEXT_FIELDS = (
+    "mode",
+    "name",
+    "opponent_name",
+    "invite",
+    "single_difficulty",
+    "single_side",
+)
+
+__all__ = [
+    "ROOT",
+    "DEFAULT_CONFIG_PATH",
+    "DEFAULT_CONFIG",
+    "SINGLE_DIFFICULTIES",
+    "SINGLE_SIDES",
+    "validate_config",
+    "load_config",
+    "save_config",
+]
+
+
+# --------------------------------------------------------------------------- #
+# 基础类型转换
+# --------------------------------------------------------------------------- #
+def _to_int(value: Any, label: str) -> int:
+    """把 value 转成 int；失败抛带字段名的中文 ValueError。"""
+    if isinstance(value, bool):
+        raise ValueError(f"{label}必须是整数")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        raise ValueError(f"{label}必须是整数")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{label}必须是整数")
+        try:
+            return int(text)
+        except ValueError:
+            # 兼容 "1500.0"、"1e3" 这类整数值的字符串写法。
+            try:
+                number = float(text)
+            except (ValueError, OverflowError):
+                raise ValueError(f"{label}必须是整数") from None
+            if math.isfinite(number) and number.is_integer():
+                return int(number)
+            raise ValueError(f"{label}必须是整数") from None
+    raise ValueError(f"{label}必须是整数")
+
+
+def _to_float(value: Any, label: str) -> float:
+    """把 value 转成有限 float；失败抛带字段名的中文 ValueError。"""
+    if isinstance(value, bool):
+        raise ValueError(f"{label}必须是数字")
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except OverflowError:
+            raise ValueError(f"{label}超出可表示范围") from None
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{label}必须是数字")
+        try:
+            number = float(text)
+        except (ValueError, OverflowError):
+            raise ValueError(f"{label}必须是数字") from None
+    else:
+        raise ValueError(f"{label}必须是数字")
+    if not math.isfinite(number):
+        raise ValueError(f"{label}必须是有限数字")
+    # 避免把 -0.0 写进 JSON。
+    return 0.0 if number == 0 else number
+
+
+def _to_text(value: Any, label: str) -> str:
+    """要求字符串并去除首尾空白；非字符串抛中文 ValueError。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{label}必须是字符串")
+    return value.strip()
+
+
+def _to_seed(value: Any) -> int | None:
+    """随机种子：int 或 None；数字字符串按整数解析，空白字符串视为 None。"""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return _to_int(value, "随机种子 delay_seed ")
+
+
+# --------------------------------------------------------------------------- #
+# 单字段规范化
+# --------------------------------------------------------------------------- #
+def _normalize_field(key: str, value: Any) -> Any:
+    """校验并规范化单个已知字段，失败抛中文 ValueError。"""
+    if key == "mode":
+        text = _to_text(value, "模式 mode ")
+        if not text:
+            raise ValueError("模式 mode 不能为空")
+        return text
+    if key == "name":
+        text = _to_text(value, "昵称 name ")
+        if not text:
+            raise ValueError("昵称 name 不能为空")
+        return text
+    if key == "opponent_name":
+        # 对手昵称允许留空（GUI 可按需使用默认对手名）。
+        return _to_text(value, "对手昵称 opponent_name ")
+    if key == "invite":
+        return _to_text(value, "邀请链接 invite ")
+    if key == "single_difficulty":
+        text = _to_text(value, "单人模式难度 single_difficulty ").lower()
+        if text not in SINGLE_DIFFICULTIES:
+            raise ValueError(
+                "单人模式难度 single_difficulty 必须是 "
+                "easy、medium、hard、extreme 之一"
+            )
+        return text
+    if key == "single_side":
+        text = _to_text(value, "单人模式先后手 single_side ").lower()
+        if text not in SINGLE_SIDES:
+            raise ValueError(
+                "单人模式先后手 single_side 必须是 black 或 white"
+            )
+        return text
+    if key == "delay_seed":
+        return _to_seed(value)
+    if key == "time_ms":
+        number = _to_int(value, "思考时间 time_ms ")
+        if number < 50:
+            raise ValueError("思考时间 time_ms 不能小于 50 毫秒")
+        return number
+    if key == "threads":
+        number = _to_int(value, "线程数 threads ")
+        if number < 1:
+            raise ValueError("线程数 threads 必须大于等于 1")
+        return number
+    if key == "strength":
+        number = _to_int(value, "强度 strength ")
+        if not 0 <= number <= 100:
+            raise ValueError("强度 strength 必须在 0 到 100 之间")
+        return number
+    if key == "delay_min":
+        number = _to_float(value, "延迟最小 delay_min ")
+        if number < 0:
+            raise ValueError("延迟最小 delay_min 不能小于 0 秒")
+        return number
+    if key == "delay_max":
+        number = _to_float(value, "延迟最大 delay_max ")
+        if number < 0:
+            raise ValueError("延迟最大 delay_max 不能小于 0 秒")
+        return number
+    if key == "max_moves":
+        number = _to_int(value, "最多手数 max_moves ")
+        if number < 1:
+            raise ValueError("最多手数 max_moves 必须大于等于 1")
+        return number
+    if key == "cf_wait":
+        number = _to_float(value, "CF 等待时间 cf_wait ")
+        if number < 0:
+            raise ValueError("CF 等待时间 cf_wait 不能小于 0 秒")
+        return number
+    # 正常情况下不会到这里；保留防御性分支，避免未来新增键静默漏校验。
+    raise ValueError(f"未知配置项：{key}")
+
+
+# --------------------------------------------------------------------------- #
+# 公共接口
+# --------------------------------------------------------------------------- #
+def validate_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """校验并规范化配置，返回包含全部已知键的新 dict。
+
+    - 缺少的已知键使用 ``DEFAULT_CONFIG`` 中的默认值补齐；
+    - 未知键被忽略；返回 dict 只包含 ``DEFAULT_CONFIG`` 的键；
+    - 数值字段接受数字字符串并转换类型（整数 → int，延迟/等待秒数 → float）；
+    - 非法值抛 ``ValueError``，消息为中文并带字段名；
+    - 不修改传入的 ``cfg``。
+
+    校验规则：
+    mode 非空字符串；name 非空字符串；opponent_name/invite 字符串；
+    time_ms >= 50；threads >= 1；0 <= strength <= 100；
+    0 <= delay_min <= delay_max；max_moves >= 1；cf_wait >= 0；
+    delay_seed 为整数或 None（空白字符串按 None 处理）；
+    single_difficulty 为 easy/medium/hard/extreme 之一（忽略首尾空白与大小写）；
+    single_side 为 black/white 之一（忽略首尾空白与大小写）。
+    """
+    if not isinstance(cfg, Mapping):
+        raise ValueError("配置必须是字典（dict）")
+
+    normalized: dict[str, Any] = {}
+    for key, default in DEFAULT_CONFIG.items():
+        raw = cfg[key] if key in cfg else default
+        normalized[key] = _normalize_field(key, raw)
+
+    if normalized["delay_min"] > normalized["delay_max"]:
+        raise ValueError(
+            "延迟范围无效：要求 0 <= delay_min <= delay_max"
+            f"（当前 delay_min={normalized['delay_min']}, "
+            f"delay_max={normalized['delay_max']}）"
+        )
+    return normalized
+
+
+def _resolve_path(path: str | os.PathLike[str] | None) -> Path:
+    """显式路径原样转 Path；未指定时使用 ROOT/gui_config.json。"""
+    return Path(path) if path is not None else DEFAULT_CONFIG_PATH
+
+
+def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """读取 GUI 配置，默认路径为 ``ROOT/gui_config.json``。
+
+    返回的始终是包含全部已知键的规范化 dict，且为独立副本，调用方可以随意修改。
+
+    容错策略：
+    - 文件不存在：静默返回默认配置副本（只记 debug 日志）。
+    - 读取失败（OSError/UnicodeError）、JSON 损坏、顶层不是 dict：
+      记录 warning 并整体回退为默认配置副本，不抛异常。
+    - 顶层是 dict：与默认值合并，未知键忽略；逐字段校验，某个字段非法时
+      只把该字段回退为默认值并记 warning，其他合法字段保留。若
+      delay_min/delay_max 联合约束不成立，则这两个字段成对回退默认值。
+      single_difficulty/single_side 非法时同样只单独回退默认值
+      （extreme/black），不影响其他字段。
+    """
+    target = _resolve_path(path)
+    try:
+        text = target.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        logger.debug("配置文件不存在，使用默认配置：%s", target)
+        return dict(DEFAULT_CONFIG)
+    except (OSError, UnicodeError) as exc:
+        logger.warning("读取配置文件 %s 失败，使用默认配置：%s", target, exc)
+        return dict(DEFAULT_CONFIG)
+
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        logger.warning("配置文件 %s 不是合法 JSON，使用默认配置：%s", target, exc)
+        return dict(DEFAULT_CONFIG)
+
+    if not isinstance(raw, dict):
+        logger.warning(
+            "配置文件 %s 顶层不是 JSON 对象（实际为 %s），使用默认配置",
+            target,
+            type(raw).__name__,
+        )
+        return dict(DEFAULT_CONFIG)
+
+    # 逐字段容错合并：非法字段单独回退默认，保留其余合法字段。
+    merged: dict[str, Any] = dict(DEFAULT_CONFIG)
+    for key, default in DEFAULT_CONFIG.items():
+        if key not in raw:
+            continue
+        try:
+            merged[key] = _normalize_field(key, raw[key])
+        except ValueError as exc:
+            logger.warning(
+                "配置字段 %s 的值无效，回退默认值 %r：%s",
+                key,
+                default,
+                exc,
+            )
+
+    # 延迟范围是联合约束；任一端非法已单独回退，这里处理两端各自合法但
+    # min > max（或仅给了一端导致与默认另一端冲突）的情况。
+    if merged["delay_min"] > merged["delay_max"]:
+        logger.warning(
+            "配置延迟范围无效（delay_min=%r, delay_max=%r），两项回退默认值 %r / %r",
+            merged["delay_min"],
+            merged["delay_max"],
+            DEFAULT_CONFIG["delay_min"],
+            DEFAULT_CONFIG["delay_max"],
+        )
+        merged["delay_min"] = DEFAULT_CONFIG["delay_min"]
+        merged["delay_max"] = DEFAULT_CONFIG["delay_max"]
+
+    # 理论上上面已经得到合法完整配置；再跑一遍公共校验作为最后防线。
+    try:
+        return validate_config(merged)
+    except ValueError as exc:  # pragma: no cover - 防御性兜底
+        logger.warning("配置合并后仍未通过校验，整体回退默认配置：%s", exc)
+        return dict(DEFAULT_CONFIG)
+
+
+def save_config(
+    cfg: Mapping[str, Any],
+    path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """校验配置并以 UTF-8 JSON 原子写入，返回目标 ``Path``。
+
+    - 先调用 ``validate_config``；非法配置直接抛 ``ValueError``，不创建目录、
+      不触碰目标文件。
+    - 默认写入 ``ROOT/gui_config.json``；显式路径支持 str 或 Path。
+    - 只写入规范化后的已知键（未知键被丢弃），编码 UTF-8，
+      ``ensure_ascii=False, indent=2``，中文不转义。
+    - 在目标同目录创建临时文件，写完 flush + fsync 后用 ``os.replace`` 原子替换；
+      任一步失败会清理临时文件并抛出原异常，已有目标文件保持原样。
+    """
+    normalized = validate_config(cfg)
+    target = _resolve_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    fd_open = True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd_open = False
+            json.dump(normalized, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
