@@ -37,11 +37,23 @@ Wire facts verified against Rapfi 250615 (see ``logs/engine_protocol_notes.md``)
 * ``ERROR ...`` lines report failures and must never be read as a move.
   Diagnostic lines may contain coordinates (``MESSAGE ... | H5 G6`` or even
   ``7,7`` inside a message), so only a whole line matching ``int,int`` counts.
+
+Reliability
+-----------
+``best_move`` treats a dead child process, a broken pipe / EOF while writing
+or reading, and ``EngineTimeout`` as recoverable: it cleans up the failed
+process, starts a fresh one and retries the same position **once**.  Every
+automatic restart increments ``restart_count`` and logs a WARNING on
+``logging.getLogger("gomoku_bot.engine")``.  Protocol errors such as an
+out-of-board or occupied answer do not trigger a retry while the process is
+alive.  After an explicit ``close()`` the engine stays closed (no automatic
+restart) until ``start()`` is called explicitly.
 """
 
 from __future__ import annotations
 
 import collections
+import logging
 import operator
 import os
 import queue
@@ -58,6 +70,7 @@ __all__ = [
     "RapfiEngine",
     "EngineError",
     "EngineStartupError",
+    "EngineIOError",
     "EngineTimeout",
     "EngineProtocolError",
     "find_default_exe",
@@ -84,6 +97,7 @@ _MOVE_RE = re.compile(r"^\s*(-?\d+)\s*,\s*(-?\d+)\s*$")
 _DIAGNOSTIC_PREFIXES = ("MESSAGE", "DEBUG", "INFO")
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_logger = logging.getLogger("gomoku_bot.engine")
 
 
 # --------------------------------------------------------------------------- #
@@ -95,6 +109,10 @@ class EngineError(RuntimeError):
 
 class EngineStartupError(EngineError):
     """Rapfi could not be launched or failed during the startup handshake."""
+
+
+class EngineIOError(EngineError):
+    """Transport failure: child exited, EOF on stdout, broken pipe or write error."""
 
 
 class EngineTimeout(EngineError, TimeoutError):
@@ -279,6 +297,8 @@ class RapfiEngine:
         self._reader: Optional[threading.Thread] = None
         self._lock = threading.RLock()
         self._current_time_ms: Optional[int] = None
+        self._closed = False
+        self._ever_started = False
 
         # Observability for callers / smoke tests / logs.
         self.startup_time_s: Optional[float] = None
@@ -286,6 +306,8 @@ class RapfiEngine:
         self.last_raw_lines: List[str] = []
         self.last_move_line: Optional[str] = None
         self.about_line: Optional[str] = None
+        self.restart_count: int = 0
+        self.last_restart_reason: Optional[str] = None
         self.transcript: Deque[Tuple[str, str]] = collections.deque(maxlen=4000)
 
     # ------------------------------------------------------------------ #
@@ -295,6 +317,14 @@ class RapfiEngine:
     def is_running(self) -> bool:
         proc = self._proc
         return proc is not None and proc.poll() is None
+
+    @property
+    def pid(self) -> Optional[int]:
+        """OS pid of the live Rapfi child, or None when no child is running."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return proc.pid
+        return None
 
     def __enter__(self) -> "RapfiEngine":
         return self.start()
@@ -313,6 +343,7 @@ class RapfiEngine:
         """Launch Rapfi (if needed) and complete the startup handshake."""
         with self._lock:
             if self.is_running:
+                self._closed = False
                 return self
             if self._proc is not None:
                 self._terminate_process()
@@ -364,12 +395,20 @@ class RapfiEngine:
                 raise EngineStartupError(f"Rapfi startup failed: {exc}; raw tail={raw_tail}") from exc
 
             self._current_time_ms = self.time_ms
+            self._ever_started = True
+            self._closed = False
             self.startup_time_s = time.perf_counter() - t0
             return self
 
     def close(self) -> None:
-        """Send END and stop the child process (idempotent)."""
+        """Send END and stop the child process (idempotent).
+
+        Marks the engine as explicitly closed: later ``best_move``/``about``
+        calls raise instead of silently respawning Rapfi until ``start()`` is
+        called again by the caller.
+        """
         with self._lock:
+            self._closed = True
             proc = self._proc
             if proc is None:
                 return
@@ -444,14 +483,14 @@ class RapfiEngine:
     def _write_raw(self, payload: bytes) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None:
-            raise EngineError("Rapfi engine is not running")
+            raise EngineIOError("Rapfi engine is not running")
         if proc.poll() is not None:
-            raise EngineError(f"Rapfi engine has exited (exit code {proc.poll()})")
+            raise EngineIOError(f"Rapfi engine has exited (exit code {proc.poll()})")
         try:
             proc.stdin.write(payload)
             proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
-            raise EngineError(f"failed to write to Rapfi engine: {exc}") from exc
+            raise EngineIOError(f"failed to write to Rapfi engine: {exc}") from exc
 
     def _send_line(self, line: str) -> None:
         self.transcript.append((">>", line))
@@ -465,7 +504,7 @@ class RapfiEngine:
     def _read_line(self, deadline: float, what: str) -> str:
         q = self._queue
         if q is None:
-            raise EngineError("Rapfi engine is not running")
+            raise EngineIOError("Rapfi engine is not running")
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -475,7 +514,7 @@ class RapfiEngine:
             except queue.Empty:
                 proc = self._proc
                 if proc is not None and proc.poll() is not None and q.empty():
-                    raise EngineError(
+                    raise EngineIOError(
                         f"Rapfi engine exited (exit code {proc.poll()}) while waiting for {what}; "
                         f"raw tail={self.last_raw_lines[-8:]}"
                     ) from None
@@ -488,7 +527,7 @@ class RapfiEngine:
                         code = proc.wait(timeout=0.5)
                     except Exception:
                         code = proc.poll()
-                raise EngineError(
+                raise EngineIOError(
                     f"Rapfi engine closed stdout while waiting for {what} (exit code {code}); "
                     f"raw tail={self.last_raw_lines[-8:]}"
                 )
@@ -560,8 +599,13 @@ class RapfiEngine:
     def about(self, timeout_s: float = 3.0) -> str:
         """Return Rapfi's identification line (``name="Rapfi", version=...``)."""
         with self._lock:
+            if self._closed:
+                raise EngineError("RapfiEngine is closed; call start() explicitly to launch Rapfi again")
             if not self.is_running:
-                self.start()
+                if self._ever_started:
+                    self._auto_restart("process not running before about")
+                else:
+                    self.start()
             self._send_line("ABOUT")
             deadline = time.monotonic() + timeout_s
             while True:
@@ -576,6 +620,106 @@ class RapfiEngine:
                     continue
                 self.about_line = stripped
                 return stripped
+
+    # ------------------------------------------------------------------ #
+    # Failure detection / automatic restart
+    # ------------------------------------------------------------------ #
+    def _process_dead(self, grace_s: float = 0.0) -> bool:
+        """True when there is no live child; optionally wait briefly for an exit."""
+        proc = self._proc
+        if proc is None:
+            return True
+        if proc.poll() is not None:
+            return True
+        if grace_s > 0:
+            try:
+                proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                return False
+            except Exception:
+                return True
+            return True
+        return False
+
+    def _is_recoverable(self, exc: BaseException) -> bool:
+        """Whether *exc* is a transport/liveness failure worth one restart+retry.
+
+        * ``EngineTimeout``: the child stopped answering (possibly hung) -> yes.
+        * ``EngineIOError`` / ``BrokenPipeError`` / ``OSError`` / EOF: dead child
+          or broken pipe -> yes.
+        * ``EngineProtocolError`` (out-of-board / occupied / UNKNOWN) and plain
+          ``EngineError`` (an engine-reported ``ERROR`` line): no while the child
+          is alive; only yes when the process has died in the meantime.
+        """
+        if isinstance(exc, (EngineTimeout, EngineIOError, BrokenPipeError, ConnectionError, EOFError, OSError)):
+            return True
+        if isinstance(exc, EngineError):
+            # Give a just-crashed child a short moment to be reaped so a
+            # protocol error racing the exit still counts as "process died".
+            return self._process_dead(grace_s=0.1)
+        return False
+
+    def _auto_restart(self, reason: str) -> None:
+        """Clean up the failed child, count + log the restart, and start a fresh one.
+
+        The caller must hold ``self._lock``; ``start()`` re-enters the RLock on
+        the same thread, so there is no deadlock.
+        """
+        self._terminate_process()
+        self.restart_count += 1
+        self.last_restart_reason = reason
+        _logger.warning("Rapfi engine auto-restart #%d: %s", self.restart_count, reason)
+        self.start()
+
+    def _best_move_once(self, parsed: Sequence[Move], color: int, ms: int) -> Tuple[int, int]:
+        """Run one BOARD/YXBOARD exchange on the current child (lock held)."""
+        self.last_raw_lines = []
+        self.last_move_line = None
+        self.last_elapsed_s = None
+
+        if ms != self._current_time_ms:
+            self._send_line(f"INFO TIMEOUT_TURN {ms}")
+            self._current_time_ms = ms
+
+        lines: List[str] = ["BOARD" if self.protocol == "board" else "YXBOARD"]
+        for row, col, stone in parsed:
+            who = 1 if stone == color else 2  # 1 = engine's own stone, 2 = opponent
+            lines.append(f"{col},{row},{who}")  # wire order: x=col, y=row
+        lines.append("DONE")
+        if self.protocol != "board":
+            lines.append("YXNBEST 1")  # YXBOARD is silent; this triggers the search
+
+        t_call = time.perf_counter()
+        self._send_lines(lines)
+        budget_s = ms / 1000.0 + self.grace_s
+        deadline = time.monotonic() + budget_s
+        try:
+            move_line = self._wait_for_move(deadline)
+        except EngineTimeout as exc:
+            elapsed = time.perf_counter() - t_call
+            self._abort_search()
+            raise EngineTimeout(
+                f"Rapfi did not return a move within {budget_s:.2f}s "
+                f"(time_ms={ms}, elapsed={elapsed:.2f}s); raw tail={self.last_raw_lines[-8:]}"
+            ) from exc
+        self.last_elapsed_s = time.perf_counter() - t_call
+
+        match = _MOVE_RE.match(move_line)
+        assert match is not None
+        x, y = int(match.group(1)), int(match.group(2))
+        row, col = y, x  # wire x=col, y=row -> project row, col
+        if not (0 <= row < BOARD_SIZE and 0 <= col < BOARD_SIZE):
+            raise EngineProtocolError(
+                f"Rapfi returned an out-of-board move {move_line!r} -> (row={row}, col={col}); "
+                f"raw tail={self.last_raw_lines[-8:]}"
+            )
+        if any(r == row and c == col for r, c, _ in parsed):
+            raise EngineProtocolError(
+                f"Rapfi returned an occupied point {move_line!r} -> (row={row}, col={col}); "
+                f"raw tail={self.last_raw_lines[-8:]}"
+            )
+        self.last_move_line = move_line
+        return row, col
 
     def best_move(self, moves: Iterable[Move], our_color, time_ms: Optional[int] = None) -> Tuple[int, int]:
         """Ask Rapfi for the best move for ``our_color`` in ``moves``.
@@ -594,6 +738,19 @@ class RapfiEngine:
         Returns
         -------
         (row, col) in project coordinates, guaranteed in range and empty.
+
+        Reliability
+        -----------
+        If the child process is found dead before the call, it is restarted
+        automatically (counted in ``restart_count``) and the position is sent to
+        the fresh process.  If the exchange fails because the process died, the
+        pipe broke / EOF occurred, or the search timed out, the failed process
+        is cleaned up, a new one is started (``restart_count += 1`` plus a
+        WARNING log) and the same position is retried **once**.  A second
+        failure propagates to the caller.  Protocol errors (out-of-board /
+        occupied / engine ``ERROR`` line) do not trigger a retry while the
+        process is alive.  After ``close()`` the call raises ``EngineError``
+        without restarting anything.
         """
         color = _normalize_color(our_color)
         ms = self.time_ms if time_ms is None else _positive_int(time_ms, "time_ms")
@@ -611,56 +768,42 @@ class RapfiEngine:
             raise ValueError("board is full; no legal move left")
 
         with self._lock:
+            if self._closed:
+                raise EngineError("RapfiEngine is closed; call start() explicitly to launch Rapfi again")
+            restarted_this_call = False
             if not self.is_running:
-                self.start()
-            self.last_raw_lines = []
-            self.last_move_line = None
-            self.last_elapsed_s = None
-
-            if ms != self._current_time_ms:
-                self._send_line(f"INFO TIMEOUT_TURN {ms}")
-                self._current_time_ms = ms
-
-            lines: List[str] = ["BOARD" if self.protocol == "board" else "YXBOARD"]
-            for row, col, stone in parsed:
-                who = 1 if stone == color else 2  # 1 = engine's own stone, 2 = opponent
-                lines.append(f"{col},{row},{who}")  # wire order: x=col, y=row
-            lines.append("DONE")
-            if self.protocol != "board":
-                lines.append("YXNBEST 1")  # YXBOARD is silent; this triggers the search
-
-            t_call = time.perf_counter()
-            self._send_lines(lines)
-            budget_s = ms / 1000.0 + self.grace_s
-            deadline = time.monotonic() + budget_s
+                if self._ever_started:
+                    # The child died between calls (or was killed externally):
+                    # clean up and relaunch before attempting the move.  This
+                    # uses the single automatic-restart budget for this call.
+                    self._auto_restart("process not running before best_move")
+                    restarted_this_call = True
+                else:
+                    self.start()  # first-ever lazy launch, not a restart
             try:
-                move_line = self._wait_for_move(deadline)
-            except EngineTimeout as exc:
-                elapsed = time.perf_counter() - t_call
-                self._abort_search()
-                raise EngineTimeout(
-                    f"Rapfi did not return a move within {budget_s:.2f}s "
-                    f"(time_ms={ms}, elapsed={elapsed:.2f}s); raw tail={self.last_raw_lines[-8:]}"
-                ) from exc
-            self.last_elapsed_s = time.perf_counter() - t_call
+                return self._best_move_once(parsed, color, ms)
+            except Exception as exc:
+                if restarted_this_call or not self._is_recoverable(exc):
+                    raise
+                first_exc = exc
 
-            match = _MOVE_RE.match(move_line)
-            assert match is not None
-            x, y = int(match.group(1)), int(match.group(2))
-            row, col = y, x  # wire x=col, y=row -> project row, col
-            if not (0 <= row < BOARD_SIZE and 0 <= col < BOARD_SIZE):
-                raise EngineProtocolError(
-                    f"Rapfi returned an out-of-board move {move_line!r} -> (row={row}, col={col}); "
-                    f"raw tail={self.last_raw_lines[-8:]}"
-                )
-            if any(r == row and c == col for r, c, _ in parsed):
-                raise EngineProtocolError(
-                    f"Rapfi returned an occupied point {move_line!r} -> (row={row}, col={col}); "
-                    f"raw tail={self.last_raw_lines[-8:]}"
-                )
-            self.last_move_line = move_line
-            return row, col
+            # Recoverable failure: one automatic restart + one retry, never more.
+            self._auto_restart(f"{type(first_exc).__name__}: {first_exc}")
+            try:
+                return self._best_move_once(parsed, color, ms)
+            except Exception as retry_exc:
+                try:
+                    retry_exc.add_note(
+                        f"RapfiEngine: retry after automatic restart #{self.restart_count} "
+                        f"also failed (first failure: {type(first_exc).__name__}: {first_exc})"
+                    )
+                except Exception:
+                    pass
+                raise
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         state = "running" if self.is_running else "stopped"
-        return f"RapfiEngine(exe_path={str(self.exe_path)!r}, protocol={self.protocol!r}, {state})"
+        return (
+            f"RapfiEngine(exe_path={str(self.exe_path)!r}, protocol={self.protocol!r}, "
+            f"{state}, restarts={self.restart_count})"
+        )

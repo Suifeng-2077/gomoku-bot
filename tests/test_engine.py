@@ -12,8 +12,10 @@ ERROR / timeout / MESSAGE filtering paths without needing Rapfi.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,6 +29,7 @@ from gomoku_bot.board import BLACK, BOARD_SIZE, EMPTY, WHITE  # noqa: E402
 from gomoku_bot.engine import (  # noqa: E402
     DEFAULT_ENGINE_DIR,
     EngineError,
+    EngineIOError,
     EngineProtocolError,
     EngineTimeout,
     RapfiEngine,
@@ -277,13 +280,148 @@ def test_invalid_inputs_raise_value_error_without_breaking_engine(engine):
 
 
 # --------------------------------------------------------------------------- #
+# Reliability: automatic restart + single retry (real Rapfi)
+# --------------------------------------------------------------------------- #
+def _warnings_from_engine(caplog):
+    return [
+        record
+        for record in caplog.records
+        if record.name == "gomoku_bot.engine" and record.levelno == logging.WARNING
+    ]
+
+
+def test_lazy_first_start_is_not_counted_as_restart():
+    eng = RapfiEngine(time_ms=300, threads=2)
+    try:
+        assert eng.restart_count == 0 and not eng.is_running
+        assert eng.best_move([], "black") == (7, 7)  # first-ever lazy launch
+        assert eng.restart_count == 0
+        assert eng.is_running and eng.pid is not None
+    finally:
+        eng.close()
+
+
+def test_real_engine_auto_restarts_after_child_killed(caplog):
+    moves_white = [(7, 7, BLACK)]
+    with RapfiEngine(time_ms=300, threads=2) as eng:
+        assert eng.restart_count == 0
+        assert eng.best_move([], "black") == (7, 7)
+        old_pid = eng.pid
+        assert old_pid is not None and eng.restart_count == 0
+
+        # Kill the child behind the wrapper's back, then ask for a move again.
+        proc = eng._proc
+        proc.kill()
+        proc.wait(timeout=5.0)
+        assert not eng.is_running
+
+        with caplog.at_level(logging.WARNING, logger="gomoku_bot.engine"):
+            result = eng.best_move(moves_white, "white", time_ms=300)
+        assert_legal_move(result, moves_white)
+        assert eng.restart_count == 1
+        assert eng.is_running and eng.pid is not None and eng.pid != old_pid
+        warnings = _warnings_from_engine(caplog)
+        assert any("auto-restart #1" in record.getMessage() for record in warnings)
+        # The fresh process is fully usable for further moves.
+        assert eng.best_move([], "black", time_ms=300) == (7, 7)
+        assert eng.restart_count == 1
+
+        # Second kill -> second automatic restart, new pid again.
+        pid_before_second_kill = eng.pid
+        proc2 = eng._proc
+        proc2.kill()
+        proc2.wait(timeout=5.0)
+        assert eng.best_move([], "black", time_ms=300) == (7, 7)
+        assert eng.restart_count == 2
+        assert eng.pid not in (None, old_pid, pid_before_second_kill)
+        assert eng.last_restart_reason and "not running" in eng.last_restart_reason
+
+
+def test_real_engine_auto_restarts_when_killed_mid_search(caplog):
+    moves = [(7, 7, BLACK), (14, 13, WHITE)]  # H8/N15 -> black to move, real search
+    eng = RapfiEngine(time_ms=800, threads=2)
+    eng.start()
+    try:
+        old_pid = eng.pid
+        assert old_pid is not None
+        eng.last_raw_lines = []
+        outcome = {}
+
+        def call_best_move():
+            try:
+                outcome["result"] = eng.best_move(moves, "black", time_ms=800)
+            except BaseException as exc:  # noqa: BLE001 - reported via outcome
+                outcome["error"] = exc
+
+        with caplog.at_level(logging.WARNING, logger="gomoku_bot.engine"):
+            worker = threading.Thread(target=call_best_move, daemon=True)
+            worker.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                proc = eng._proc
+                snapshot = list(eng.last_raw_lines)
+                if proc is not None and proc.poll() is None and any(
+                    ("OptiTime" in line or "Depth" in line) for line in snapshot
+                ):
+                    break
+                time.sleep(0.005)
+            else:
+                pytest.fail("Rapfi never started printing search diagnostics")
+            proc = eng._proc
+            assert proc is not None and proc.poll() is None
+            proc.kill()  # crash in the middle of the search
+            proc.wait(timeout=5.0)
+            worker.join(timeout=15.0)
+            assert not worker.is_alive(), "best_move did not recover after mid-search kill"
+
+        assert "error" not in outcome, outcome.get("error")
+        result = outcome["result"]
+        assert_legal_move(result, moves)
+        assert eng.restart_count == 1
+        assert eng.is_running and eng.pid not in (None, old_pid)
+        warnings = _warnings_from_engine(caplog)
+        assert any("auto-restart #1" in record.getMessage() for record in warnings)
+        # The recovered engine answers subsequent calls without further restarts.
+        assert eng.best_move([], "black", time_ms=300) == (7, 7)
+        assert eng.restart_count == 1
+    finally:
+        eng.close()
+
+
+def test_close_prevents_auto_restart_until_explicit_start():
+    eng = RapfiEngine(time_ms=300, threads=2)
+    eng.start()
+    try:
+        assert eng.best_move([], "black") == (7, 7)
+        eng.close()
+        assert not eng.is_running
+        restarts = eng.restart_count
+        with pytest.raises(EngineError, match="closed"):
+            eng.best_move([], "black")
+        with pytest.raises(EngineError, match="closed"):
+            eng.about()
+        assert eng.restart_count == restarts
+        assert not eng.is_running and eng._proc is None
+
+        # An explicit start() re-enables normal operation.
+        eng.start()
+        assert eng.is_running
+        assert eng.best_move([], "black") == (7, 7)
+        assert eng.restart_count == restarts
+    finally:
+        eng.close()
+
+
+# --------------------------------------------------------------------------- #
 # Fake-engine tests: ERROR lines, timeout, coordinate-looking diagnostics
 # --------------------------------------------------------------------------- #
 FAKE_ENGINE_SOURCE = r'''
+import os
 import sys
 
 args = [a for a in sys.argv[1:] if a != "--force-utf8"]
 mode = args[0] if args else "normal"
+marker = args[1] if len(args) > 1 else ""
 
 
 def out(text):
@@ -340,6 +478,16 @@ while True:
                 break
         if mode == "timeout":
             continue  # stay "thinking" until YXSTOP arrives
+        if mode == "crash_on_board":
+            sys.exit(1)  # die mid-search without answering
+        if mode == "occupied_first":
+            if marker and not os.path.exists(marker):
+                with open(marker, "w", encoding="utf-8") as fh:
+                    fh.write("first process")
+                out("7,7")  # occupied in the test position
+                sys.exit(0)  # ...and the process dies right after answering
+            out("7,6")
+            continue
         respond_move()
     elif cmd == "YXBOARD":
         while True:
@@ -352,7 +500,7 @@ while True:
 '''
 
 
-def _make_fake_engine(tmp_path: Path, mode: str) -> RapfiEngine:
+def _make_fake_engine(tmp_path: Path, mode: str, *extra_args: str) -> RapfiEngine:
     script = tmp_path / "fake_rapfi.py"
     script.write_text(FAKE_ENGINE_SOURCE, encoding="utf-8")
     if os.name == "nt":
@@ -370,7 +518,7 @@ def _make_fake_engine(tmp_path: Path, mode: str) -> RapfiEngine:
         time_ms=100,
         threads=2,
         strength=100,
-        extra_args=[mode],
+        extra_args=[mode, *extra_args],
         grace_s=0.4,
         startup_timeout_s=5.0,
     )
@@ -383,6 +531,7 @@ def test_fake_engine_takes_only_bare_coordinate_line(tmp_path):
         assert eng.best_move([], "black") == (6, 7)
         assert eng.last_move_line == "7,6"
         assert any("7,7 looks like a coordinate" in line for line in eng.last_raw_lines)
+        assert eng.restart_count == 0
 
 
 def test_fake_engine_error_line_raises_engine_error(tmp_path):
@@ -390,6 +539,9 @@ def test_fake_engine_error_line_raises_engine_error(tmp_path):
         with pytest.raises(EngineError, match="simulated search failure"):
             eng.best_move([], "black")
         # ERROR is not a move and must not be returned as a coordinate.
+        # The process is still alive, so this is not retried and not restarted.
+        assert eng.is_running
+        assert eng.restart_count == 0
 
 
 def test_fake_engine_timeout_raises_and_stops_search(tmp_path):
@@ -401,6 +553,11 @@ def test_fake_engine_timeout_raises_and_stops_search(tmp_path):
         assert 0.3 <= elapsed < 3.0, f"timeout took {elapsed:.3f}s (budget was 0.5s)"
         sent = [line for direction, line in eng.transcript if direction == ">>"]
         assert "YXSTOP" in sent
+        # A timeout is retried exactly once on a fresh process, then raises.
+        assert eng.restart_count == 1
+        assert sent.count("START 15") == 2
+        assert sent.count("BOARD") == 2
+        assert sent.count("YXSTOP") == 2
 
 
 def test_fake_engine_rejects_occupied_and_out_of_board_moves(tmp_path):
@@ -408,9 +565,44 @@ def test_fake_engine_rejects_occupied_and_out_of_board_moves(tmp_path):
         moves = [(7, 7, BLACK)]
         with pytest.raises(EngineProtocolError, match="occupied"):
             eng.best_move(moves, "white")
+        # Protocol errors with a live process are not retried and not restarted.
+        assert eng.is_running and eng.restart_count == 0
     with _make_fake_engine(tmp_path, "outofboard") as eng:
         with pytest.raises(EngineProtocolError, match="out-of-board"):
             eng.best_move([], "black")
+        assert eng.is_running and eng.restart_count == 0
+
+
+def test_fake_engine_repeated_crash_retries_only_once(tmp_path, caplog):
+    with _make_fake_engine(tmp_path, "crash_on_board") as eng:
+        with caplog.at_level(logging.WARNING, logger="gomoku_bot.engine"):
+            with pytest.raises(EngineIOError):
+                eng.best_move([], "black")
+        # First attempt dies -> one restart + one retry; the retry dies too and
+        # the error propagates instead of looping.
+        assert eng.restart_count == 1
+        sent = [line for direction, line in eng.transcript if direction == ">>"]
+        assert sent.count("START 15") == 2
+        assert sent.count("BOARD") == 2
+        warnings = _warnings_from_engine(caplog)
+        assert len(warnings) == 1 and "auto-restart #1" in warnings[0].getMessage()
+
+
+def test_fake_engine_protocol_error_retries_only_when_process_died(tmp_path, caplog):
+    marker = tmp_path / "occupied_first.marker"
+    with _make_fake_engine(tmp_path, "occupied_first", str(marker)) as eng:
+        moves = [(7, 7, BLACK)]
+        with caplog.at_level(logging.WARNING, logger="gomoku_bot.engine"):
+            # First process answers "7,7" (occupied) and dies; the wrapper sees
+            # the dead child, restarts once, and the second process answers "7,6".
+            result = eng.best_move(moves, "white")
+        assert result == (6, 7)
+        assert marker.exists()
+        assert eng.restart_count == 1
+        sent = [line for direction, line in eng.transcript if direction == ">>"]
+        assert sent.count("BOARD") == 2
+        warnings = _warnings_from_engine(caplog)
+        assert len(warnings) == 1 and "EngineProtocolError" in warnings[0].getMessage()
 
 
 def test_fake_engine_startup_error_is_reported(tmp_path):

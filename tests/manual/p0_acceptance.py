@@ -540,7 +540,7 @@ class P0GuiAcceptance:
             "stats_file_has_2_jsonl_rows": len(stats_rows) == 2,
             "stats_file_rows_match_GAME_records": len(stats_rows) == len(games) and [r.get("index") for r in stats_rows] == [1, 2],
             "stats_panel_text_has_expected_fields": all(k in panel for k in ("共 2 局", "胜率", "当前连胜", "最佳", "执黑", "执白", "平均")),
-            "saved_config_18_keys": isinstance(saved_cfg, dict) and set(saved_cfg.keys()) == set(DEFAULT_CONFIG.keys()) and len(saved_cfg) == 18,
+            "saved_config_18_keys": isinstance(saved_cfg, dict) and set(saved_cfg.keys()) == set(DEFAULT_CONFIG.keys()) and len(saved_cfg) == len(DEFAULT_CONFIG),
             "saved_config_games_2": isinstance(saved_cfg, dict) and saved_cfg.get("games") == 2,
             "saved_config_auto_rematch_true": isinstance(saved_cfg, dict) and saved_cfg.get("auto_rematch") is True,
             "saved_config_stop_on_loss_false": isinstance(saved_cfg, dict) and saved_cfg.get("stop_on_loss") is False,
@@ -636,7 +636,7 @@ class P0GuiAcceptance:
             st_g3, val_g3 = read_with(games="3", auto_rematch=False, stop_on_loss=True, profile="qa-test_01")
             st_plong, val_plong = read_with(profile="x" * 41)
             cfg_checks = {
-                "read_config_valid_returns_18_keys": st_ok == "ok" and isinstance(val_ok, dict) and set(val_ok.keys()) == set(DEFAULT_CONFIG.keys()) and len(val_ok) == 18,
+                "read_config_valid_returns_18_keys": st_ok == "ok" and isinstance(val_ok, dict) and set(val_ok.keys()) == set(DEFAULT_CONFIG.keys()) and len(val_ok) == len(DEFAULT_CONFIG),
                 "read_config_valid_values": st_ok == "ok" and val_ok.get("games") == 2 and val_ok.get("auto_rematch") is True and val_ok.get("stop_on_loss") is False and val_ok.get("profile") == "browser_single",
                 "read_config_games_0_rejected": st_g0 == "ValueError" and "连续局数" in str(val_g0),
                 "read_config_games_abc_rejected": st_gabc == "ValueError" and "连续局数" in str(val_gabc),

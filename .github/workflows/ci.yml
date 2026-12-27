@@ -67,4 +67,6 @@ jobs:
             tests/test_profiles.py \
             tests/test_cli_session.py \
             tests/test_release_assets.py \
+            tests/test_delay_policy.py \
+            tests/test_gamerecords.py \
             -q

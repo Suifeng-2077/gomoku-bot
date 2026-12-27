@@ -36,6 +36,20 @@ P0 连续对局 / 账号配置（追加在原 14 个键之后，原键顺序不�
 - profile：账号配置名（对应 profiles/<name> 这个 Chrome 用户数据目录），
   字符串，默认 "browser_single"；去首尾空白后必须非空，只允许英文字母、数字、
   下划线和连字符，长度 1~40。
+
+P1 仅提示 / 延迟策略 / 窗口体验（追加在原 18 个键之后，共 25 键，原键顺序不变）：
+- hint_only：仅提示（不落子）模式，布尔，默认 False。为 True 时 BotController 以
+  dry_run 运行：只计算并高亮建议落点，由用户在 Chrome 里自己落子。
+- delay_dist：每手延迟分布，字符串，默认 "uniform"；允许 uniform / fixed /
+  normal / lognormal（去首尾空白并转小写后校验，取值来自 delay_policy.DISTRIBUTIONS）。
+- long_think_prob：触发「长考」的概率，浮点，默认 0.0，要求 0 <= p <= 1；
+  拒绝 bool、NaN、无穷大。
+- long_think_extra：长考时额外增加的秒数，浮点，默认 0.0，要求 >= 0。
+- delay_schedule：按手指定的延迟序列（秒），字符串，默认 ""；空白等价于不用序列；
+  非空时必须是逗号分隔的有限非负数（如 "2, 1.5, 1"），用
+  delay_policy.parse_schedule 校验，非法抛中文 ValueError；序列非空时优先于分布。
+- always_on_top：窗口置顶，布尔，默认 False。
+- sound_on：对局结束 / 出现建议落点时播放系统提示音，布尔，默认 False。
 """
 
 from __future__ import annotations
@@ -49,6 +63,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .delay_policy import DISTRIBUTIONS as DELAY_DISTRIBUTIONS, parse_schedule
 from .profiles import DEFAULT_PROFILE, MAX_PROFILE_NAME_LEN, is_valid_profile_name
 
 logger = logging.getLogger(__name__)
@@ -77,14 +92,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_rematch": True,
     "stop_on_loss": False,
     "profile": DEFAULT_PROFILE,
+    # ---- P1：仅提示 / 延迟策略 / 窗口体验（追加在末尾，保持原 18 键顺序不变） ----
+    "hint_only": False,
+    "delay_dist": "uniform",
+    "long_think_prob": 0.0,
+    "long_think_extra": 0.0,
+    "delay_schedule": "",
+    "always_on_top": False,
+    "sound_on": False,
 }
 
 SINGLE_DIFFICULTIES = ("easy", "medium", "hard", "extreme")
 SINGLE_SIDES = ("black", "white")
 
 _INT_FIELDS = ("time_ms", "threads", "strength", "max_moves", "games")
-_FLOAT_FIELDS = ("delay_min", "delay_max", "cf_wait")
-_BOOL_FIELDS = ("auto_rematch", "stop_on_loss")
+_FLOAT_FIELDS = ("delay_min", "delay_max", "cf_wait", "long_think_prob", "long_think_extra")
+_BOOL_FIELDS = ("auto_rematch", "stop_on_loss", "hint_only", "always_on_top", "sound_on")
 _TEXT_FIELDS = (
     "mode",
     "name",
@@ -93,6 +116,8 @@ _TEXT_FIELDS = (
     "single_difficulty",
     "single_side",
     "profile",
+    "delay_dist",
+    "delay_schedule",
 )
 
 # 布尔字段接受的文本写法（去首尾空白、转小写后比较）。
@@ -105,6 +130,7 @@ __all__ = [
     "DEFAULT_CONFIG",
     "SINGLE_DIFFICULTIES",
     "SINGLE_SIDES",
+    "DELAY_DISTRIBUTIONS",
     "validate_config",
     "load_config",
     "save_config",
@@ -264,6 +290,39 @@ def _normalize_field(key: str, value: Any) -> Any:
         if number < 1:
             raise ValueError("连续局数 games 必须大于等于 1")
         return number
+    if key == "delay_dist":
+        text = _to_text(value, "延迟分布 delay_dist ").lower()
+        if text not in DELAY_DISTRIBUTIONS:
+            raise ValueError(
+                "延迟分布 delay_dist 必须是 " + "、".join(DELAY_DISTRIBUTIONS) + " 之一"
+            )
+        return text
+    if key == "long_think_prob":
+        number = _to_float(value, "长考概率 long_think_prob ")
+        if not 0.0 <= number <= 1.0:
+            raise ValueError("长考概率 long_think_prob 必须在 0 到 1 之间")
+        return number
+    if key == "long_think_extra":
+        number = _to_float(value, "长考加时 long_think_extra ")
+        if number < 0:
+            raise ValueError("长考加时 long_think_extra 不能小于 0 秒")
+        return number
+    if key == "delay_schedule":
+        if not isinstance(value, str):
+            raise ValueError("延迟序列 delay_schedule 必须是字符串（逗号分隔的非负数，如 2, 1.5, 1）")
+        text = value.strip()
+        if text:
+            try:
+                parse_schedule(text)
+            except ValueError as exc:
+                raise ValueError(f"延迟序列 delay_schedule 不合法：{exc}") from None
+        return text
+    if key == "hint_only":
+        return _to_bool(value, "仅提示 hint_only ")
+    if key == "always_on_top":
+        return _to_bool(value, "窗口置顶 always_on_top ")
+    if key == "sound_on":
+        return _to_bool(value, "提示音 sound_on ")
     if key == "delay_seed":
         return _to_seed(value)
     if key == "time_ms":
@@ -327,6 +386,10 @@ def validate_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
     games 为 >= 1 的整数；
     auto_rematch / stop_on_loss 为布尔（接受 bool、0/1、true/false 等写法）；
     profile 为去空白后非空、只含字母数字下划线连字符且长度 1~40 的字符串。
+    hint_only / always_on_top / sound_on 为布尔（接受规则同 auto_rematch）；
+    delay_dist 为 uniform/fixed/normal/lognormal 之一（忽略首尾空白与大小写）；
+    long_think_prob 为 0~1 的有限数字（转 float）；long_think_extra 为 >= 0 的有限数字（转 float）；
+    delay_schedule 为空白或逗号分隔的有限非负数（经 delay_policy.parse_schedule 校验，去首尾空白）。
     """
     if not isinstance(cfg, Mapping):
         raise ValueError("配置必须是字典（dict）")
@@ -366,6 +429,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
        （extreme/black），不影响其他字段。games/auto_rematch/stop_on_loss/profile
        非法时也只单独回退各自的默认值（1/True/False/"browser_single"），
        旧版本（14 键或更早）的配置文件读取后自动补齐这 4 个新键。
+       P1 的 7 个键（hint_only/delay_dist/long_think_prob/long_think_extra/
+       delay_schedule/always_on_top/sound_on）同样逐项校验、非法时只回退该字段
+       默认值（False/"uniform"/0.0/0.0/""/False/False）；旧版 18 键配置读取后
+       自动补齐这 7 个新键。
     """
     target = _resolve_path(path)
     try:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import csv
 import re
 import threading
 import time
@@ -20,7 +21,9 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from gomoku_bot import cli as cli_mod
+from gomoku_bot import gamerecords
 from gomoku_bot.controller import RunResult
+from gomoku_bot.delay_policy import DelayPolicy
 from gomoku_bot.site import REMATCH_CLICK_JS, GomokuSite
 from gomoku_bot.stats import StatsStore
 
@@ -230,6 +233,12 @@ def _invoke_cli(
     argv = [subcommand, "--name", name, "--log-dir", str(tmp_path / "logs")]
     if "--no-stats" not in extra and "--stats-path" not in extra:
         argv += ["--stats-path", str(tmp_path / "stats.jsonl")]
+    if (
+        "--no-records" not in extra
+        and "--no-stats" not in extra
+        and "--records-dir" not in extra
+    ):
+        argv += ["--records-dir", str(tmp_path / "records")]
     argv += list(extra)
     args = cli_mod.build_parser().parse_args(argv)
     rc = cli_mod._run(args, mode)
@@ -245,7 +254,10 @@ def _json_lines(stdout: str, prefix: str) -> List[Any]:
 
 
 def _marker_sequence(stdout: str) -> List[str]:
-    markers = ("GAME=", "SUMMARY=", "GAMES=", "RESULT=", "REMATCH_ERROR=", "REMATCH_SKIPPED=")
+    markers = (
+        "GAME=", "SUMMARY=", "GAMES=", "RESULT=", "REMATCH_ERROR=", "REMATCH_SKIPPED=",
+        "RECORD=", "SGF=", "CSV=", "RECORD_ERROR=", "SGF_ERROR=", "CSV_ERROR=",
+    )
     seq = []
     for line in stdout.splitlines():
         for marker in markers:
@@ -325,7 +337,8 @@ def test_run_host_two_games_prints_outputs_and_writes_stats(
     assert re.fullmatch(r"events_host_\d{8}_\d{6}_g2\.jsonl", Path(second.kwargs["log_path"]).name)
     assert first.kwargs["log_path"] != second.kwargs["log_path"]
 
-    assert _marker_sequence(stdout) == ["GAME", "GAME", "SUMMARY", "GAMES", "RESULT"]
+    assert _marker_sequence(stdout) == ["GAME", "RECORD", "GAME", "RECORD", "SUMMARY", "GAMES", "RESULT"]
+    assert "delay_policy" not in first.kwargs and "delay_policy" not in second.kwargs
     games = _json_lines(stdout, "GAME=")
     assert [g["index"] for g in games] == [1, 2]
     assert [g["result"] for g in games] == ["win", "loss"]
@@ -359,6 +372,14 @@ def test_run_host_two_games_prints_outputs_and_writes_stats(
     stored = StatsStore(tmp_path / "stats.jsonl").load()
     assert len(stored) == 2
     assert [row["result"] for row in stored] == ["win", "loss"]
+
+    record_paths = [Path(value) for value in _payloads(stdout, "RECORD=")]
+    assert len(record_paths) == 2
+    assert all(path.exists() for path in record_paths)
+    assert {path.parent for path in record_paths} == {tmp_path / "records"}
+    saved_games = [gamerecords.load_game(path) for path in record_paths]
+    assert [doc["record"]["index"] for doc in saved_games] == [1, 2]
+    assert [len(doc["moves"]) for doc in saved_games] == [5, 6]
 
 
 def test_stop_on_loss_continues_after_win_then_stops_after_loss(
@@ -410,7 +431,7 @@ def test_abnormal_status_never_auto_rematches(
     assert len(FakeController.instances) == 1
     assert result.site.rematch_calls == 0
     assert "REMATCH_ERROR=" not in stdout and "REMATCH_SKIPPED=" not in stdout
-    assert _marker_sequence(stdout) == ["GAME", "SUMMARY", "GAMES", "RESULT"]
+    assert _marker_sequence(stdout) == ["GAME", "RECORD", "SUMMARY", "GAMES", "RESULT"]
     game = _json_lines(stdout, "GAME=")[0]
     assert game["status"] == status
     assert game["result"] == "unknown"
@@ -440,19 +461,264 @@ def test_no_stats_skips_history_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     stats_path = tmp_path / "must-not-exist" / "history.jsonl"
+    records_dir = tmp_path / "must-not-exist-records"
     specs = [{"status": "ended", "final_result": _win(), "moves": [(7, 7, 1)]}]
     result = _invoke_cli(
         monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
-        extra=["--games", "1", "--no-stats", "--stats-path", str(stats_path)],
+        extra=[
+            "--games", "1", "--no-stats", "--stats-path", str(stats_path),
+            "--records-dir", str(records_dir), "--export-sgf", str(tmp_path / "no-sgf"),
+        ],
     )
     stdout = capsys.readouterr().out
 
     assert result.rc == 0
     assert not stats_path.exists()
     assert not stats_path.parent.exists()
+    assert not records_dir.exists()
+    assert "RECORD=" not in stdout and "SGF=" not in stdout
     summary = _json_lines(stdout, "SUMMARY=")[0]
     assert summary["total"] == 1 and summary["wins"] == 1
     assert len(_json_lines(stdout, "GAMES=")[0]) == 1
+
+
+# ---------------------------------------------------------------------------
+# P1: delay policy, hint-only, saved records and SGF/CSV export
+# ---------------------------------------------------------------------------
+def test_build_parser_accepts_p1_options() -> None:
+    parser = cli_mod.build_parser()
+    args = parser.parse_args([
+        "host",
+        "--delay-dist", "normal",
+        "--long-think-prob", "0.25",
+        "--long-think-extra", "1.5",
+        "--delay-schedule", "1, 0.5, 2",
+        "--hint-only",
+        "--no-records",
+        "--records-dir", "recs",
+        "--export-sgf", "sgf-out",
+        "--export-csv", "series.csv",
+    ])
+    assert args.delay_dist == "normal"
+    assert args.long_think_prob == 0.25
+    assert args.long_think_extra == 1.5
+    assert args.delay_schedule == "1, 0.5, 2"
+    assert args.hint_only is True
+    assert args.no_records is True
+    assert args.records_dir == "recs"
+    assert args.export_sgf == "sgf-out"
+    assert args.export_csv == "series.csv"
+    assert args.no_stats is False
+
+    defaults = parser.parse_args(["host"])
+    assert defaults.delay_dist is None
+    assert defaults.long_think_prob == 0.0
+    assert defaults.long_think_extra == 0.0
+    assert defaults.delay_schedule == ""
+    assert defaults.hint_only is False
+    assert defaults.no_records is False
+    assert defaults.records_dir is None
+    assert defaults.export_sgf is None
+    assert defaults.export_csv is None
+
+    for dist in ("uniform", "fixed", "normal", "lognormal"):
+        assert parser.parse_args(["host", "--delay-dist", dist]).delay_dist == dist
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["host", "--delay-dist", "beta"],
+        ["host", "--delay-schedule", "1,-2"],
+        ["host", "--delay-schedule", "1,,2"],
+        ["host", "--delay-schedule", "abc"],
+        ["host", "--long-think-prob", "-0.01"],
+        ["host", "--long-think-prob", "1.01"],
+        ["host", "--long-think-prob", "nan"],
+        ["host", "--long-think-extra", "-0.1"],
+        ["host", "--long-think-extra", "inf"],
+    ],
+)
+def test_build_parser_rejects_invalid_p1_delay_options(argv: List[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        cli_mod.build_parser().parse_args(argv)
+    assert info.value.code == 2
+
+
+def test_invalid_delay_range_exits_2_before_creating_controller(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    specs = [{"status": "ended", "final_result": _win(), "moves": [(7, 7, 1)]}]
+    result = _invoke_cli(
+        monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
+        extra=["--games", "2", "--delay-dist", "normal", "--delay-min", "2", "--delay-max", "0.5"],
+    )
+    captured = capsys.readouterr()
+    assert result.rc == 2
+    assert FakeController.instances == []
+    assert "DELAY_ERROR=" in captured.err
+    assert result.engine.closed and result.site.closed
+    assert "RECORD=" not in captured.out and "CSV=" not in captured.out
+
+
+def test_delay_policy_receives_normal_long_think_and_schedule(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    specs = [{"status": "ended", "final_result": _win(), "moves": [(7, 7, 1), (7, 8, 2)]}]
+    result = _invoke_cli(
+        monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
+        extra=[
+            "--games", "1", "--delay-dist", "normal",
+            "--delay-min", "0.5", "--delay-max", "2.5", "--delay-seed", "42",
+            "--long-think-prob", "0.3", "--long-think-extra", "1.5",
+            "--delay-schedule", "0.2, 0.4, 0.6",
+        ],
+    )
+    assert result.rc == 0
+    assert len(FakeController.instances) == 1
+    policy = FakeController.instances[0].kwargs["delay_policy"]
+    assert isinstance(policy, DelayPolicy)
+    assert policy.mode == "normal"
+    assert policy.min_s == 0.5 and policy.max_s == 2.5
+    assert policy.seed == 42
+    assert policy.long_think_prob == 0.3
+    assert policy.long_think_extra == 1.5
+    assert policy.schedule == [0.2, 0.4, 0.6]
+    assert policy.sample(1) == 0.4
+
+
+@pytest.mark.parametrize(
+    ("extra", "attribute", "expected"),
+    [
+        (["--delay-max", "1.2"], "max_s", 1.2),
+        (["--delay-dist", "fixed", "--delay-min", "0.5"], "mode", "fixed"),
+        (["--delay-schedule", "1, 2"], "schedule", [1.0, 2.0]),
+        (["--long-think-prob", "0.5"], "long_think_prob", 0.5),
+        (["--long-think-extra", "2"], "long_think_extra", 2.0),
+    ],
+)
+def test_each_delay_option_activates_delay_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra: List[str],
+    attribute: str,
+    expected: Any,
+) -> None:
+    specs = [{"status": "ended", "final_result": _win(), "moves": [(7, 7, 1)]}]
+    result = _invoke_cli(
+        monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
+        extra=["--games", "1"] + list(extra),
+    )
+    capsys.readouterr()
+    assert result.rc == 0
+    policy = FakeController.instances[0].kwargs["delay_policy"]
+    assert isinstance(policy, DelayPolicy)
+    assert getattr(policy, attribute) == expected
+
+
+@pytest.mark.parametrize("flags", [["--hint-only"], ["--dry-run"], ["--hint-only", "--dry-run"]])
+def test_hint_only_or_dry_run_sets_controller_dry_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flags: List[str],
+) -> None:
+    specs = [{"status": "ended", "final_result": _win(), "moves": [(7, 7, 1)]}]
+    result = _invoke_cli(
+        monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
+        extra=["--games", "1"] + list(flags),
+    )
+    capsys.readouterr()
+    assert result.rc == 0
+    assert FakeController.instances[0].kwargs["dry_run"] is True
+    assert result.args.dry_run is ("--dry-run" in flags)
+    assert result.args.hint_only is ("--hint-only" in flags)
+
+
+def test_two_games_save_records_export_sgf_and_csv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    records_dir = tmp_path / "custom_records"
+    sgf_dir = tmp_path / "sgf_out"
+    csv_path = tmp_path / "exports" / "series.csv"
+    specs = [
+        {
+            "status": "ended", "final_result": _win(),
+            "moves": [(7, 7, 1), (7, 8, 2), (8, 8, 1), (8, 9, 2), (9, 9, 1)],
+            "moves_clicked": 3, "elapsed_s": 1.25,
+        },
+        {
+            "status": "ended", "final_result": _loss(),
+            "moves": [(7, 7, 1), (7, 8, 2), (8, 8, 1), (8, 9, 2), (9, 9, 1), (9, 10, 2)],
+            "moves_clicked": 3, "elapsed_s": 2.5,
+        },
+    ]
+    result = _invoke_cli(
+        monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
+        extra=[
+            "--games", "2",
+            "--records-dir", str(records_dir),
+            "--export-sgf", str(sgf_dir),
+            "--export-csv", str(csv_path),
+        ],
+    )
+    stdout = capsys.readouterr().out
+
+    assert result.rc == 0
+    assert _marker_sequence(stdout) == [
+        "GAME", "RECORD", "SGF", "GAME", "RECORD", "SGF", "SUMMARY", "GAMES", "RESULT", "CSV",
+    ]
+    record_paths = [Path(value) for value in _payloads(stdout, "RECORD=")]
+    sgf_paths = [Path(value) for value in _payloads(stdout, "SGF=")]
+    assert len(record_paths) == 2 and len(sgf_paths) == 2
+    assert all(path.exists() and path.parent == records_dir for path in record_paths)
+    assert all(path.exists() and path.parent == sgf_dir for path in sgf_paths)
+    assert [path.stem for path in sgf_paths] == [path.stem for path in record_paths]
+    for path in sgf_paths:
+        text = path.read_text(encoding="utf-8")
+        assert ";B[" in text and ";W[" in text
+        assert "GM[4]" in text and "SZ[15]" in text
+    for path, expected_count in zip(record_paths, (5, 6)):
+        doc = gamerecords.load_game(path)
+        assert len(doc["moves"]) == expected_count
+
+    csv_payloads = _payloads(stdout, "CSV=")
+    assert csv_payloads == [str(csv_path)]
+    assert csv_path.exists()
+    rows = list(csv.reader(csv_path.read_text(encoding="utf-8").splitlines()))
+    assert len(rows) == 3
+    assert rows[0][0] == "index" and len(rows[0]) == 15
+    assert [row[0] for row in rows[1:]] == ["1", "2"]
+    assert [row[6] for row in rows[1:]] == ["win", "loss"]
+
+
+def test_no_records_suppresses_record_and_sgf_but_csv_still_exports(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    records_dir = tmp_path / "records_suppressed"
+    sgf_dir = tmp_path / "sgf_suppressed"
+    csv_path = tmp_path / "series_no_records.csv"
+    specs = [{"status": "ended", "final_result": _win(), "moves": [(7, 7, 1), (7, 8, 2)]}]
+    result = _invoke_cli(
+        monkeypatch, tmp_path, subcommand="host", mode="host", specs=specs,
+        extra=[
+            "--games", "1", "--no-records",
+            "--records-dir", str(records_dir),
+            "--export-sgf", str(sgf_dir),
+            "--export-csv", str(csv_path),
+        ],
+    )
+    stdout = capsys.readouterr().out
+
+    assert result.rc == 0
+    assert not records_dir.exists()
+    assert not sgf_dir.exists()
+    assert "RECORD=" not in stdout and "SGF=" not in stdout
+    assert _marker_sequence(stdout) == ["GAME", "SUMMARY", "GAMES", "RESULT", "CSV"]
+    assert len(StatsStore(tmp_path / "stats.jsonl").load()) == 1
+    rows = list(csv.reader(csv_path.read_text(encoding="utf-8").splitlines()))
+    assert len(rows) == 2 and rows[1][6] == "win"
 
 
 # ---------------------------------------------------------------------------
@@ -554,7 +820,7 @@ def test_browser_online_rematch_failure_is_reported_and_nonzero(
     errors = _payloads(stdout, "REMATCH_ERROR=")
     assert len(errors) == 1
     assert "simulated rematch rejection" in errors[0]
-    assert _marker_sequence(stdout) == ["GAME", "REMATCH_ERROR", "SUMMARY", "GAMES", "RESULT"]
+    assert _marker_sequence(stdout) == ["GAME", "RECORD", "REMATCH_ERROR", "SUMMARY", "GAMES", "RESULT"]
     assert _json_lines(stdout, "SUMMARY=")[0]["total"] == 1
 
 

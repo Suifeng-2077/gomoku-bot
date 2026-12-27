@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gomoku_bot import gui_config
 from gomoku_bot.gui_config import (
+    DELAY_DISTRIBUTIONS,
     DEFAULT_CONFIG,
     DEFAULT_CONFIG_PATH,
     ROOT,
@@ -44,6 +45,13 @@ EXPECTED_DEFAULT = {
     "auto_rematch": True,
     "stop_on_loss": False,
     "profile": "browser_single",
+    "hint_only": False,
+    "delay_dist": "uniform",
+    "long_think_prob": 0.0,
+    "long_think_extra": 0.0,
+    "delay_schedule": "",
+    "always_on_top": False,
+    "sound_on": False,
 }
 KNOWN_KEYS = list(EXPECTED_DEFAULT)
 CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -74,7 +82,14 @@ def test_default_config_exact_values_and_key_order():
     assert isinstance(DEFAULT_CONFIG["auto_rematch"], bool)
     assert isinstance(DEFAULT_CONFIG["stop_on_loss"], bool)
     assert isinstance(DEFAULT_CONFIG["profile"], str)
-    assert len(DEFAULT_CONFIG) == 18
+    assert isinstance(DEFAULT_CONFIG["hint_only"], bool)
+    assert isinstance(DEFAULT_CONFIG["delay_dist"], str)
+    assert isinstance(DEFAULT_CONFIG["long_think_prob"], float)
+    assert isinstance(DEFAULT_CONFIG["long_think_extra"], float)
+    assert isinstance(DEFAULT_CONFIG["delay_schedule"], str)
+    assert isinstance(DEFAULT_CONFIG["always_on_top"], bool)
+    assert isinstance(DEFAULT_CONFIG["sound_on"], bool)
+    assert len(DEFAULT_CONFIG) == 25
 
 
 def test_root_and_default_path_point_to_project_root():
@@ -86,7 +101,7 @@ def test_validate_empty_fills_all_known_keys_with_defaults():
     result = validate_config({})
     assert result == EXPECTED_DEFAULT
     assert list(result) == KNOWN_KEYS
-    assert len(result) == 18
+    assert len(result) == 25
     assert result is not DEFAULT_CONFIG
     assert isinstance(result["cf_wait"], float)
     assert result["cf_wait"] == 45.0
@@ -97,6 +112,13 @@ def test_validate_empty_fills_all_known_keys_with_defaults():
     assert result["auto_rematch"] is True
     assert result["stop_on_loss"] is False
     assert result["profile"] == "browser_single"
+    assert result["hint_only"] is False
+    assert result["delay_dist"] == "uniform"
+    assert result["long_think_prob"] == 0.0 and type(result["long_think_prob"]) is float
+    assert result["long_think_extra"] == 0.0 and type(result["long_think_extra"]) is float
+    assert result["delay_schedule"] == ""
+    assert result["always_on_top"] is False
+    assert result["sound_on"] is False
 
 
 def test_validate_returns_independent_dict_and_does_not_mutate_input():
@@ -480,6 +502,64 @@ def test_delay_seed_invalid_values_raise(bad_seed):
         {"profile": "com1"},
         {"profile": "a\n1"},
         {"profile": "acc/../browser_single"},
+        {"hint_only": 2},
+        {"hint_only": "maybe"},
+        {"hint_only": None},
+        {"always_on_top": 2},
+        {"always_on_top": "on-ish"},
+        {"always_on_top": []},
+        {"sound_on": 2},
+        {"sound_on": "loud"},
+        {"sound_on": {}},
+        {"delay_dist": ""},
+        {"delay_dist": "   "},
+        {"delay_dist": "gaussian"},
+        {"delay_dist": "Uniform!"},
+        {"delay_dist": "均匀"},
+        {"delay_dist": None},
+        {"delay_dist": 0},
+        {"delay_dist": True},
+        {"delay_dist": ["uniform"]},
+        {"long_think_prob": -0.01},
+        {"long_think_prob": -1},
+        {"long_think_prob": 1.01},
+        {"long_think_prob": 2},
+        {"long_think_prob": "1.5"},
+        {"long_think_prob": "abc"},
+        {"long_think_prob": ""},
+        {"long_think_prob": None},
+        {"long_think_prob": True},
+        {"long_think_prob": float("nan")},
+        {"long_think_prob": float("inf")},
+        {"long_think_prob": ["0.5"]},
+        {"long_think_extra": -0.1},
+        {"long_think_extra": -5},
+        {"long_think_extra": "-0.01"},
+        {"long_think_extra": "abc"},
+        {"long_think_extra": ""},
+        {"long_think_extra": None},
+        {"long_think_extra": True},
+        {"long_think_extra": float("nan")},
+        {"long_think_extra": float("inf")},
+        {"long_think_extra": {"s": 1}},
+        {"delay_schedule": 123},
+        {"delay_schedule": None},
+        {"delay_schedule": True},
+        {"delay_schedule": ["1", "2"]},
+        {"delay_schedule": "abc"},
+        {"delay_schedule": "1,abc"},
+        {"delay_schedule": "1,,2"},
+        {"delay_schedule": ",1"},
+        {"delay_schedule": "1,"},
+        {"delay_schedule": "1, 2,"},
+        {"delay_schedule": "-1"},
+        {"delay_schedule": "1,-2"},
+        {"delay_schedule": "1;-2"},
+        {"delay_schedule": "1 2"},
+        {"delay_schedule": "nan"},
+        {"delay_schedule": "inf"},
+        {"delay_schedule": "1, nan"},
+        {"delay_schedule": "1, inf"},
     ],
 )
 def test_invalid_values_raise_value_error_with_chinese_message(patch):
@@ -641,6 +721,16 @@ def test_save_rejects_invalid_config_without_touching_existing_file(tmp_path):
         {"stop_on_loss": 2},
         {"profile": "../evil"},
         {"profile": ""},
+        {"hint_only": "maybe"},
+        {"always_on_top": 2},
+        {"sound_on": "loud"},
+        {"delay_dist": "gaussian"},
+        {"long_think_prob": 1.5},
+        {"long_think_prob": "abc"},
+        {"long_think_extra": -1},
+        {"delay_schedule": "1,,2"},
+        {"delay_schedule": "1,-2"},
+        {"delay_schedule": "abc"},
     ):
         with pytest.raises(ValueError):
             save_config(bad, path)
@@ -815,6 +905,13 @@ def test_load_partial_config_merges_defaults_and_ignores_unknown(tmp_path):
     assert cfg["auto_rematch"] is True
     assert cfg["stop_on_loss"] is False
     assert cfg["profile"] == "browser_single"
+    assert cfg["hint_only"] is False
+    assert cfg["delay_dist"] == "uniform"
+    assert cfg["long_think_prob"] == 0.0
+    assert cfg["long_think_extra"] == 0.0
+    assert cfg["delay_schedule"] == ""
+    assert cfg["always_on_top"] is False
+    assert cfg["sound_on"] is False
     assert "unknown" not in cfg
     assert list(cfg) == KNOWN_KEYS
 
@@ -884,6 +981,13 @@ def test_load_old_12_key_config_gets_single_mode_defaults(tmp_path):
         "auto_rematch",
         "stop_on_loss",
         "profile",
+        "hint_only",
+        "delay_dist",
+        "long_think_prob",
+        "long_think_extra",
+        "delay_schedule",
+        "always_on_top",
+        "sound_on",
     }
     old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if key not in added_later}
     assert len(old_cfg) == 12
@@ -899,8 +1003,15 @@ def test_load_old_12_key_config_gets_single_mode_defaults(tmp_path):
     assert cfg["auto_rematch"] is True
     assert cfg["stop_on_loss"] is False
     assert cfg["profile"] == "browser_single"
+    assert cfg["hint_only"] is False
+    assert cfg["delay_dist"] == "uniform"
+    assert cfg["long_think_prob"] == 0.0
+    assert cfg["long_think_extra"] == 0.0
+    assert cfg["delay_schedule"] == ""
+    assert cfg["always_on_top"] is False
+    assert cfg["sound_on"] is False
     assert list(cfg) == KNOWN_KEYS
-    assert len(cfg) == 18
+    assert len(cfg) == 25
 
 
 def test_load_single_fields_valid_values_are_normalized_and_preserved(tmp_path):
@@ -1119,7 +1230,7 @@ def test_p0_defaults_and_key_append_positions():
     assert DEFAULT_CONFIG["auto_rematch"] is True
     assert DEFAULT_CONFIG["stop_on_loss"] is False
     assert DEFAULT_CONFIG["profile"] == "browser_single"
-    # 原 14 键顺序保持不变，4 个新键按固定顺序追加在末尾。
+    # 原 14 键顺序保持不变，P0 的 4 个键与 P1 的 7 个键按固定顺序追加在后面。
     assert KNOWN_KEYS[:14] == [
         "mode",
         "name",
@@ -1136,8 +1247,17 @@ def test_p0_defaults_and_key_append_positions():
         "single_difficulty",
         "single_side",
     ]
-    assert KNOWN_KEYS[14:] == ["games", "auto_rematch", "stop_on_loss", "profile"]
-    assert len(KNOWN_KEYS) == 18
+    assert KNOWN_KEYS[14:18] == ["games", "auto_rematch", "stop_on_loss", "profile"]
+    assert KNOWN_KEYS[18:] == [
+        "hint_only",
+        "delay_dist",
+        "long_think_prob",
+        "long_think_extra",
+        "delay_schedule",
+        "always_on_top",
+        "sound_on",
+    ]
+    assert len(KNOWN_KEYS) == 25
 
 
 @pytest.mark.parametrize(
@@ -1283,8 +1403,20 @@ def test_p0_fields_roundtrip_through_save_and_load(tmp_path):
 
 def test_load_old_14_key_config_gets_p0_defaults(tmp_path):
     """升级前只有 14 个键的配置文件仍能读取，P0 新键补默认值。"""
-    p0_keys = {"games", "auto_rematch", "stop_on_loss", "profile"}
-    old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if key not in p0_keys}
+    added_later = {
+        "games",
+        "auto_rematch",
+        "stop_on_loss",
+        "profile",
+        "hint_only",
+        "delay_dist",
+        "long_think_prob",
+        "long_think_extra",
+        "delay_schedule",
+        "always_on_top",
+        "sound_on",
+    }
+    old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if key not in added_later}
     assert len(old_cfg) == 14
     old_cfg["name"] = "Old14"
     old_cfg["single_difficulty"] = "hard"
@@ -1298,8 +1430,15 @@ def test_load_old_14_key_config_gets_p0_defaults(tmp_path):
     assert cfg["auto_rematch"] is True
     assert cfg["stop_on_loss"] is False
     assert cfg["profile"] == "browser_single"
+    assert cfg["hint_only"] is False
+    assert cfg["delay_dist"] == "uniform"
+    assert cfg["long_think_prob"] == 0.0
+    assert cfg["long_think_extra"] == 0.0
+    assert cfg["delay_schedule"] == ""
+    assert cfg["always_on_top"] is False
+    assert cfg["sound_on"] is False
     assert list(cfg) == KNOWN_KEYS
-    assert len(cfg) == 18
+    assert len(cfg) == 25
 
 
 @pytest.mark.parametrize(
@@ -1372,3 +1511,374 @@ def test_load_p0_fields_valid_values_are_normalized_and_preserved(tmp_path):
     assert cfg["stop_on_loss"] is True
     assert cfg["profile"] == "Acc-9"
     assert list(cfg) == KNOWN_KEYS
+
+
+# --------------------------------------------------------------------------- #
+# P1：仅提示 / 延迟策略 / 窗口体验
+# （hint_only、delay_dist、long_think_prob、long_think_extra、delay_schedule、
+#   always_on_top、sound_on）
+# --------------------------------------------------------------------------- #
+def test_p1_defaults_and_distributions_constant():
+    assert DEFAULT_CONFIG["hint_only"] is False
+    assert DEFAULT_CONFIG["delay_dist"] == "uniform"
+    assert DEFAULT_CONFIG["long_think_prob"] == 0.0 and type(DEFAULT_CONFIG["long_think_prob"]) is float
+    assert DEFAULT_CONFIG["long_think_extra"] == 0.0 and type(DEFAULT_CONFIG["long_think_extra"]) is float
+    assert DEFAULT_CONFIG["delay_schedule"] == ""
+    assert DEFAULT_CONFIG["always_on_top"] is False
+    assert DEFAULT_CONFIG["sound_on"] is False
+    assert tuple(DELAY_DISTRIBUTIONS) == ("uniform", "fixed", "normal", "lognormal")
+    defaults = validate_config({})
+    assert defaults["hint_only"] is False
+    assert defaults["delay_dist"] == "uniform"
+    assert defaults["long_think_prob"] == 0.0 and type(defaults["long_think_prob"]) is float
+    assert defaults["long_think_extra"] == 0.0 and type(defaults["long_think_extra"]) is float
+    assert defaults["delay_schedule"] == ""
+    assert defaults["always_on_top"] is False
+    assert defaults["sound_on"] is False
+
+
+@pytest.mark.parametrize("field", ["hint_only", "always_on_top", "sound_on"])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, True),
+        (False, False),
+        (1, True),
+        (0, False),
+        ("true", True),
+        ("false", False),
+        (" TRUE ", True),
+        ("False", False),
+        ("1", True),
+        ("0", False),
+        ("yes", True),
+        ("no", False),
+        ("On", True),
+        ("off", False),
+        ("是", True),
+        ("否", False),
+        ("开", True),
+        ("关", False),
+    ],
+)
+def test_p1_bool_fields_accept_bool_int_and_text_spellings(field, raw, expected):
+    result = validate_config({field: raw})
+    assert result[field] is expected
+    assert type(result[field]) is bool
+    # 其余 P1 布尔字段保持默认，不受影响。
+    for other in ("hint_only", "always_on_top", "sound_on"):
+        if other != field:
+            assert result[other] is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("uniform", "uniform"),
+        ("fixed", "fixed"),
+        ("normal", "normal"),
+        ("lognormal", "lognormal"),
+        ("  NORMAL  ", "normal"),
+        ("\tLoGnOrMaL\n", "lognormal"),
+        (" Fixed ", "fixed"),
+    ],
+)
+def test_delay_dist_accepts_all_distributions_and_normalizes(raw, expected):
+    result = validate_config({"delay_dist": raw})
+    assert result["delay_dist"] == expected
+    assert type(result["delay_dist"]) is str
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0.0),
+        (1, 1.0),
+        (0.5, 0.5),
+        (0.0, 0.0),
+        (1.0, 1.0),
+        ("0", 0.0),
+        ("1", 1.0),
+        ("0.25", 0.25),
+        (" 0.75 ", 0.75),
+        ("1e-1", 0.1),
+        ("5e-1", 0.5),
+    ],
+)
+def test_long_think_prob_accepts_numbers_in_unit_interval(raw, expected):
+    result = validate_config({"long_think_prob": raw})
+    assert result["long_think_prob"] == expected
+    assert type(result["long_think_prob"]) is float
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0.0),
+        (3, 3.0),
+        (2.5, 2.5),
+        ("0", 0.0),
+        ("1.5", 1.5),
+        (" 0.25 ", 0.25),
+        ("1e1", 10.0),
+        (0.0, 0.0),
+    ],
+)
+def test_long_think_extra_accepts_non_negative_numbers(raw, expected):
+    result = validate_config({"long_think_extra": raw})
+    assert result["long_think_extra"] == expected
+    assert type(result["long_think_extra"]) is float
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", ""),
+        ("   ", ""),
+        ("\t\n", ""),
+        ("0", "0"),
+        ("2", "2"),
+        ("2,1.5, 1", "2,1.5, 1"),
+        (" 2, 1.5 , 1 ", "2, 1.5 , 1"),
+        ("0,0,0.5", "0,0,0.5"),
+        ("1e-1, 2", "1e-1, 2"),
+        ("2，1.5", "2，1.5"),
+        ("0.0, 3.25, 10", "0.0, 3.25, 10"),
+    ],
+)
+def test_delay_schedule_accepts_blank_or_comma_separated_non_negative_numbers(raw, expected):
+    result = validate_config({"delay_schedule": raw})
+    assert result["delay_schedule"] == expected
+    assert type(result["delay_schedule"]) is str
+
+
+def test_p1_fields_are_normalized_and_do_not_touch_each_other():
+    result = validate_config(
+        {
+            "name": "P1Mix",
+            "threads": "4",
+            "hint_only": "yes",
+            "delay_dist": "  Normal ",
+            "long_think_prob": "0.5",
+            "long_think_extra": "1",
+            "delay_schedule": " 2, 1.5 ",
+            "always_on_top": "1",
+            "sound_on": 1,
+        }
+    )
+    assert result["name"] == "P1Mix"
+    assert result["threads"] == 4
+    assert result["hint_only"] is True
+    assert result["delay_dist"] == "normal"
+    assert result["long_think_prob"] == 0.5 and type(result["long_think_prob"]) is float
+    assert result["long_think_extra"] == 1.0 and type(result["long_think_extra"]) is float
+    assert result["delay_schedule"] == "2, 1.5"
+    assert result["always_on_top"] is True
+    assert result["sound_on"] is True
+    # 旧字段与 P0 字段仍为默认值。
+    assert result["time_ms"] == 1500
+    assert result["games"] == 1
+    assert result["auto_rematch"] is True
+    assert result["profile"] == "browser_single"
+    # 非法 schedule 不得影响已解析出的其他字段（validate 原子失败）。
+    with pytest.raises(ValueError) as excinfo:
+        validate_config({"hint_only": True, "delay_schedule": "1,,2", "name": "X"})
+    message = str(excinfo.value)
+    assert CHINESE_RE.search(message) and "delay_schedule" in message
+    assert DEFAULT_CONFIG["hint_only"] is False
+
+
+def test_p1_fields_roundtrip_through_save_and_load(tmp_path):
+    path = tmp_path / "gui_config.json"
+    cfg = {
+        "name": "P1Save",
+        "hint_only": "yes",
+        "delay_dist": " LOGNORMAL ",
+        "long_think_prob": "0.35",
+        "long_think_extra": "2.5",
+        "delay_schedule": " 2, 1.5, 1 ",
+        "always_on_top": 1,
+        "sound_on": "true",
+    }
+    save_config(cfg, path)
+    text = path.read_text(encoding="utf-8")
+    on_disk = json.loads(text)
+    assert list(on_disk) == KNOWN_KEYS
+    assert on_disk["hint_only"] is True
+    assert on_disk["delay_dist"] == "lognormal"
+    assert on_disk["long_think_prob"] == 0.35 and type(on_disk["long_think_prob"]) is float
+    assert on_disk["long_think_extra"] == 2.5 and type(on_disk["long_think_extra"]) is float
+    assert on_disk["delay_schedule"] == "2, 1.5, 1"
+    assert on_disk["always_on_top"] is True
+    assert on_disk["sound_on"] is True
+    # JSON 里是真正的布尔/数字字面量。
+    assert '"hint_only": true' in text
+    assert '"always_on_top": true' in text
+    assert '"sound_on": true' in text
+    assert '"long_think_prob": 0.35' in text
+    assert '"long_think_extra": 2.5' in text
+    assert '"delay_dist": "lognormal"' in text
+
+    loaded = load_config(path)
+    assert loaded == on_disk
+    assert loaded["delay_schedule"] == "2, 1.5, 1"
+    assert list(loaded) == KNOWN_KEYS
+
+
+def test_load_old_18_key_config_gets_p1_defaults(tmp_path):
+    """升级前只有 18 个键（P0）的配置文件仍能读取，P1 新键补默认值。"""
+    p1_keys = {
+        "hint_only",
+        "delay_dist",
+        "long_think_prob",
+        "long_think_extra",
+        "delay_schedule",
+        "always_on_top",
+        "sound_on",
+    }
+    old_cfg = {key: value for key, value in EXPECTED_DEFAULT.items() if key not in p1_keys}
+    assert len(old_cfg) == 18
+    old_cfg["name"] = "Old18"
+    old_cfg["games"] = 3
+    old_cfg["auto_rematch"] = False
+    old_cfg["stop_on_loss"] = True
+    old_cfg["profile"] = "acc18"
+    old_cfg["delay_min"] = 0.2
+    old_cfg["delay_max"] = 0.6
+    path = _write_json(tmp_path / "gui_config.json", old_cfg)
+    cfg = load_config(path)
+    assert cfg["name"] == "Old18"
+    assert cfg["games"] == 3 and cfg["auto_rematch"] is False and cfg["stop_on_loss"] is True
+    assert cfg["profile"] == "acc18"
+    assert cfg["delay_min"] == 0.2 and cfg["delay_max"] == 0.6
+    assert cfg["hint_only"] is False
+    assert cfg["delay_dist"] == "uniform"
+    assert cfg["long_think_prob"] == 0.0 and type(cfg["long_think_prob"]) is float
+    assert cfg["long_think_extra"] == 0.0 and type(cfg["long_think_extra"]) is float
+    assert cfg["delay_schedule"] == ""
+    assert cfg["always_on_top"] is False
+    assert cfg["sound_on"] is False
+    assert list(cfg) == KNOWN_KEYS
+    assert len(cfg) == 25
+
+
+_P1_VALID_NON_DEFAULT = {
+    "hint_only": True,
+    "delay_dist": "normal",
+    "long_think_prob": 0.4,
+    "long_think_extra": 3.5,
+    "delay_schedule": "2, 1.5, 1",
+    "always_on_top": True,
+    "sound_on": True,
+}
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [
+        ("hint_only", "maybe"),
+        ("hint_only", 2),
+        ("hint_only", None),
+        ("delay_dist", "gaussian"),
+        ("delay_dist", ""),
+        ("delay_dist", 2),
+        ("long_think_prob", 1.5),
+        ("long_think_prob", -0.1),
+        ("long_think_prob", "abc"),
+        ("long_think_prob", True),
+        ("long_think_prob", float("nan")),
+        ("long_think_extra", -1),
+        ("long_think_extra", "abc"),
+        ("long_think_extra", None),
+        ("long_think_extra", float("inf")),
+        ("delay_schedule", "1,,2"),
+        ("delay_schedule", "1,-2"),
+        ("delay_schedule", "abc"),
+        ("delay_schedule", "1,"),
+        ("delay_schedule", 123),
+        ("delay_schedule", None),
+        ("always_on_top", 2),
+        ("always_on_top", "maybe"),
+        ("sound_on", 2),
+        ("sound_on", "loud"),
+    ],
+)
+def test_load_invalid_p1_field_falls_back_default_preserving_others(
+    tmp_path, caplog, bad_field, bad_value
+):
+    path = _write_json(
+        tmp_path / "gui_config.json",
+        {
+            "name": "KeepP1",
+            "time_ms": 420,
+            "threads": 5,
+            "games": 4,
+            **_P1_VALID_NON_DEFAULT,
+            bad_field: bad_value,
+        },
+    )
+    caplog.set_level(logging.WARNING, logger="gomoku_bot.gui_config")
+    cfg = load_config(path)
+    assert cfg[bad_field] == DEFAULT_CONFIG[bad_field]
+    assert type(cfg[bad_field]) is type(DEFAULT_CONFIG[bad_field])
+    # 其他合法字段（包括其他 P1 字段与 P0 字段）必须保留。
+    assert cfg["name"] == "KeepP1"
+    assert cfg["time_ms"] == 420
+    assert cfg["threads"] == 5
+    assert cfg["games"] == 4
+    for field, value in _P1_VALID_NON_DEFAULT.items():
+        if field == bad_field:
+            continue
+        assert cfg[field] == value, f"{field} 应保留合法值 {value!r}，实际 {cfg[field]!r}"
+    assert bad_field in caplog.text
+    assert list(cfg) == KNOWN_KEYS
+
+
+def test_load_p1_fields_valid_values_are_normalized_and_preserved(tmp_path):
+    path = _write_json(
+        tmp_path / "gui_config.json",
+        {
+            "name": "P1Load",
+            "hint_only": " YES ",
+            "delay_dist": "  FiXeD ",
+            "long_think_prob": " 0.25 ",
+            "long_think_extra": " 1.5 ",
+            "delay_schedule": " 2, 1.5, 1 ",
+            "always_on_top": "on",
+            "sound_on": "1",
+        },
+    )
+    cfg = load_config(path)
+    assert cfg["hint_only"] is True
+    assert cfg["delay_dist"] == "fixed"
+    assert cfg["long_think_prob"] == 0.25 and type(cfg["long_think_prob"]) is float
+    assert cfg["long_think_extra"] == 1.5 and type(cfg["long_think_extra"]) is float
+    assert cfg["delay_schedule"] == "2, 1.5, 1"
+    assert cfg["always_on_top"] is True
+    assert cfg["sound_on"] is True
+    assert cfg["delay_min"] == 0.8 and cfg["delay_max"] == 2.5  # 未给 delay_min/max 仍用默认，不因 schedule 报联合冲突
+    assert list(cfg) == KNOWN_KEYS
+
+
+def test_load_p1_valid_schedule_with_non_default_delay_range_is_preserved(tmp_path):
+    path = _write_json(
+        tmp_path / "gui_config.json",
+        {"delay_min": 0.3, "delay_max": 0.9, "delay_schedule": "1.5, 0.5", "delay_dist": "normal"},
+    )
+    cfg = load_config(path)
+    assert cfg["delay_min"] == 0.3 and cfg["delay_max"] == 0.9
+    assert cfg["delay_schedule"] == "1.5, 0.5"
+    assert cfg["delay_dist"] == "normal"
+
+
+def test_load_p1_invalid_schedule_resets_only_schedule_not_delay_range(tmp_path, caplog):
+    path = _write_json(
+        tmp_path / "gui_config.json",
+        {"delay_min": 0.3, "delay_max": 0.9, "delay_schedule": "1,-2", "name": "KeepRange"},
+    )
+    caplog.set_level(logging.WARNING, logger="gomoku_bot.gui_config")
+    cfg = load_config(path)
+    assert cfg["delay_schedule"] == ""
+    assert cfg["delay_min"] == 0.3 and cfg["delay_max"] == 0.9
+    assert cfg["name"] == "KeepRange"
+    assert "delay_schedule" in caplog.text

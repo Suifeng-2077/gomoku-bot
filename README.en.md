@@ -4,12 +4,12 @@
 ![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-5FA04E?logo=nodedotjs&logoColor=white)
 ![Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows11&logoColor=white)
 ![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
-[![Release v0.2.0](https://img.shields.io/badge/Release-v0.2.0-2EA44F?logo=github)](https://github.com/Suifeng-2077/gomoku-bot/releases/tag/v0.2.0)
-[![CI](https://github.com/Suifeng-2077/gomoku-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Suifeng-2077/gomoku-bot/actions/workflows/ci.yml)
+[![Release v0.3.0](https://img.shields.io/badge/Release-v0.3.0-2EA44F?logo=github)](https://github.com/Suifeng-2077/gomoku-bot/releases/tag/v0.3.0)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](https://github.com/Suifeng-2077/gomoku-bot/actions/workflows/ci.yml)
 
 [简体中文](README.md) | English
 
-> **gomoku-bot v0.2.0**: the Rapfi engine plus browser-driven clicks or a browser-free protocol client, with a Tkinter desktop GUI, continuous play, game statistics, account-profile management, and a Windows one-click installer.
+> **gomoku-bot v0.3.0**: the Rapfi engine plus browser-driven clicks or a browser-free protocol client, with a Tkinter desktop GUI. New: hint-only mode, delay distributions/long-think/schedules, replayable game records with SGF/CSV export, engine auto-recovery, and GUI polish.
 
 > [!WARNING]
 > This project is for learning, research, single-player games against the site AI, and private-room testing with informed consent only. The gomoku.com Terms of Service prohibit AI, bots, and automated scripts in public online games. Using public matchmaking may get your account restricted or banned, and you assume that risk.
@@ -24,16 +24,19 @@
 - [Installation, One-Click Setup, and Releases](#installation)
 - [Quick Start](#quick-start)
 - [GUI Modes](#gui)
+- [Hint-Only Mode](#hint-only)
+- [Delay Policies: Distributions, Long Think, and Schedules](#delay-policy)
+- [Game Records, Replay, and SGF/CSV Export](#records)
 - [Continuous Play and Auto-Rematch](#series)
 - [Game Statistics](#stats)
 - [Account Profiles and Single Instance](#profiles)
 - [Single-Player Mode](#single-player)
 - [Online Modes: Private Rooms and Public Matchmaking](#online)
-- [Random Delay](#random-delay)
 - [Command-Line Interface (CLI)](#cli)
 - [Configuration and Parameters](#configuration)
 - [Project Structure](#structure)
 - [How It Works](#how-it-works)
+- [Reliability: Engine Auto-Restart and Error Screenshots](#reliability)
 - [Testing](#testing)
 - [FAQ](#faq)
 - [Limitations, Fair Play, and Terms of Service](#limitations)
@@ -44,41 +47,45 @@
 
 `gomoku-bot` connects the open-source **Rapfi** engine to gomoku.com. It can play the site AI on the single-player page, host/join/self-test **private rooms with informed participants**, and run a Node.js protocol client without launching Chrome.
 
-**New in v0.2.0 (P0):**
+**New in v0.3.0 (P1):**
 
-- **Continuous play / auto-rematch**: play multiple games automatically with a game limit and an optional stop-after-a-loss rule, from both the CLI and GUI.
-- **Game statistics**: record each result, color, move count, and duration in local history; summarize win rate, streaks, Black/White records, and the last 10 games. The GUI has a stats panel; the CLI prints `GAME` / `SUMMARY` / `GAMES`.
-- **Account-profile management**: maintain multiple local Chrome account profiles (`profiles/<name>`) in the GUI, log in with one click, and clear login data. A GUI single-instance lock prevents duplicate windows.
-- **One-click install and release automation**: Windows users double-click `install.bat` to install dependencies and Rapfi, create a default config, and add a desktop shortcut. Pushing a `v*` tag makes GitHub Actions build a source release archive and publish it with assets.
+- **Hint-only mode**: the bot computes a suggested move, draws a green ring on the board, and reports its coordinate in the status bar and log, but **never clicks automatically**. You play the move yourself in the Chrome window. The CLI equivalent is `--hint-only`.
+- **Delay policies**: `uniform` / `fixed` / `normal` / `lognormal` distributions, a long-think probability and bonus, and a per-move delay schedule; still reproducible with a random seed.
+- **Game records, replay, and export**: each game is saved as a replayable JSON document under `games/records/`. The GUI has a “复盘上一局” (replay last game) window and “导出 SGF” (export SGF) button; the CLI adds `--records-dir`, `--export-sgf`, `--export-csv`, and `--no-records`.
+- **Reliability**: if the Rapfi child exits unexpectedly, the pipe breaks, or the search times out, the engine cleans up, restarts, and retries the same position **exactly once**. `restart_count`, `last_restart_reason`, and `pid` are observable. On a GUI worker exception the app attempts to save `logs/error_gui_<timestamp>.png`.
+- **GUI polish**: the left settings area is now a three-tab Notebook (“基本” / “连续对局” / “延迟与提示”); board coordinates A–O and 1–15, move numbers on stones, always-on-top, optional sound, Windows DPI awareness and Tk scaling; click logs include coordinates such as `落子：H9（第 3 手）`.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history. Core capabilities:
+**v0.2.0 (P0) features remain:** continuous play / auto-rematch, game statistics, account-profile management and the single-instance lock, the Windows one-click `install.bat`, and automated GitHub Release packaging. See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
 - **Standard 15×15 board**, playing either Black or White.
 - **9 operating modes** across the browser and browser-free paths: single-player, private rooms, public matchmaking, and scripted self-tests.
-- **Tunable playing strength**: thinking time, thread count, and engine strength.
-- **Reproducible random delay**: the total time from “my turn started” to the click can be uniformly random or fixed, with an optional seed.
-- **Desktop GUI**: live board, scrolling log, status line, stats panel, automatic config save/restore, invite-link clipboard copy, account-profile dropdown, and login window.
+- **Tunable strength and pacing**: thinking time, threads, strength, and delay policies.
+- **Desktop GUI**: live board, scrolling log, status line, stats panel, replay window, automatic config save/restore, account-profile dropdown, and login window.
 
 <a id="screenshot"></a>
 ## Screenshot
 
-![GUI screenshot: browser single-player mode with a live board and log](docs/screenshot.png)
+![GUI screenshot: v0.3.0 desktop interface with coordinate board, stats panel, and log](docs/screenshot.png)
 
-*Desktop GUI (v0.2.0): live board, stats panel, series/account-profile controls, and run log after completing two consecutive games.*
+*Desktop GUI: live board, stats panel, and run log. The controls and features added in v0.3.0 are described below.*
 
 <a id="features"></a>
 ## Features
 
+- 💡 **Hint-only mode**: never moves for you; draws a green suggested-move ring and reports the coordinate, so you can play yourself with engine analysis.
+- 🎲 **Delay policies**: `uniform` / `fixed` / `normal` / `lognormal`, long-think probability and extra time, per-move schedules indexed by our move number, and seed-based reproducibility.
+- 🗂️ **Game records**: each game is saved as `games/records/<YYYYmmdd-HHMMSS>_<mode>_g<index>.json` with the result, replayable moves, and a compact final-state summary.
+- ⏮️ **Replay and export**: the GUI “复盘上一局” window steps through moves (◀ Previous / Next ▶); “导出 SGF” saves a `.sgf` file; the CLI supports SGF and CSV export.
+- 🛡️ **Engine self-healing**: on a crash, broken pipe, or timeout, Rapfi is restarted and the same position is retried once; `restart_count`, `last_restart_reason`, and `pid` expose state.
 - 🎯 **Single-player vs the site AI**: opens the gomoku.com single-player page, selects difficulty and side, reads the DOM board, asks Rapfi for a move, and clicks the intersection automatically.
-- 🔁 **Continuous play**: `--games N` or the GUI “连续局数” field runs multiple games; supports auto-rematch and stop-after-a-loss. Public matchmaking never auto-continues.
-- 📊 **Game statistics**: history defaults to `games/history.jsonl`; the GUI stats panel and CLI summaries share the same local history. Reset it or disable persistence completely.
-- 👤 **Account-profile management**: the GUI “账号配置” dropdown manages `profiles/<name>`, with `browser_single` as default. “清除登录” deletes the selected profile's cookies/cache. Launching a second GUI is blocked by the single-instance lock with a Chinese message.
+- 🔁 **Continuous play**: `--games N` or the GUI series-length field runs multiple games; supports auto-rematch and stop-after-a-loss. Public matchmaking never auto-continues.
+- 📊 **Game statistics**: history defaults to `games/history.jsonl`; the GUI stats panel and CLI summaries share the same local history. Reset it or disable persistence.
+- 👤 **Account-profile management**: the GUI account-profile dropdown manages `profiles/<name>`, default `browser_single`. “清除登录” deletes the selected profile's cookies/cache. A second GUI launch is blocked by the single-instance lock.
 - 📦 **One-click install and release automation**: `install.bat` checks Python/Node, installs dependencies and Rapfi, creates a config, and adds a desktop shortcut. A GitHub Release workflow packages and uploads assets from version tags.
-- 🌐 **Online private rooms**: host from the browser or browser-free protocol; the GUI copies the invite URL to the clipboard automatically. Private rooms support auto-rematch when the opponent agrees.
-- 🧪 **Private-room self-test**: a scripted weak opponent (the first empty point nearest the center) exercises the full flow and automatically accepts rematches without strangers.
+- 🌐 **Online private rooms**: host or join from the browser or browser-free protocol; private rooms support auto-rematch when the opponent agrees.
+- 🧪 **Private-room self-test**: a scripted weak opponent exercises the full flow and accepts rematches automatically, without strangers.
 - ⚙️ **Browser / browser-free paths**: the browser lane uses normal visible Chrome over CDP and DOM clicks; the browser-free lane uses Node.js 22 with native WebSocket and Socket.IO.
-- ⏱️ **Random delay**: configurable range, fixed mode, and seed; engine thinking time counts toward the per-move wait budget.
-- 🖥️ **Tkinter desktop GUI**: 9 modes in a dropdown, a live 15×15 canvas, log pane, start/stop controls, and saved configuration.
+- 🖥️ **Tkinter desktop GUI**: three-tab settings Notebook, coordinate board with move numbers, always-on-top, optional sound, DPI awareness, stats panel, and replay window.
 - 🔐 **Account login**: sign in once in the selected account profile's Chrome profile and it is remembered next time. Cookies stay local and are never shipped in the repository.
 
 <a id="requirements"></a>
@@ -86,8 +93,8 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history. Core capabilities
 
 | Component | Requirement | Notes |
 |---|---|---|
-| Operating system | **Windows 10/11** | Primary platform; `install.bat`, desktop shortcut, browser discovery, Chrome profiles, and CDP launch logic target Windows |
-| Python | **3.11+** (tested on 3.13) | GUI, controller, Rapfi wrapper, series/stats, tests |
+| Operating system | **Windows 10/11** | Primary platform; `install.bat`, desktop shortcut, DPI awareness, sound, browser discovery, Chrome profiles, and CDP launch logic target Windows |
+| Python | **3.11+** (tested on 3.13) | GUI, controller, Rapfi wrapper, delay policies, game records, tests |
 | Node.js | **22+** | The browser-free client uses the built-in `WebSocket`; no third-party npm packages |
 | Google Chrome | Current stable | Browser modes open a real Chrome window driven via `--remote-debugging-port` and CDP |
 | Python packages | `requirements.txt` | `playwright`, `py7zr`, `pytest` |
@@ -97,7 +104,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history. Core capabilities
 
 ### Option 1: One-click install (Windows)
 
-1. Open [GitHub Releases](https://github.com/Suifeng-2077/gomoku-bot/releases) and download `gomoku-bot-v0.2.0.zip` from `v0.2.0`.
+1. Open [GitHub Releases](https://github.com/Suifeng-2077/gomoku-bot/releases) and download `gomoku-bot-v0.3.0.zip` from `v0.3.0`.
 2. Extract it to any directory (spaces in the path are fine).
 3. Double-click `install.bat` in the extracted root.
 
@@ -131,7 +138,7 @@ python scripts/setup_engine.py
 
 Rapfi is licensed under GPL-3.0 and its binaries are **not bundled** in this repository. The first installation needs network access to the GitHub release. If the engine is already installed the download is skipped; pass `--force` to reinstall. You can also double-click `install.bat` in a source checkout to install dependencies, the engine, a default config, and the desktop shortcut.
 
-Optional: copy the example configuration. `gui_config.example.json` now contains **18 config keys** and presets “browser single-player / extreme / Black / 4 threads”, with series defaults `games=1`, `auto_rematch=true`, `stop_on_loss=false`, and `profile="browser_single"`.
+Optional: copy the example configuration. `gui_config.example.json` now contains **25 config keys** and presets “browser single-player / extreme / Black / 4 threads”. Series defaults are `games=1`, `auto_rematch=true`, `stop_on_loss=false`, `profile="browser_single"`. New P1 defaults are `hint_only=false`, `delay_dist="uniform"`, `long_think_prob=0.0`, `long_think_extra=0.0`, `delay_schedule=""`, `always_on_top=false`, and `sound_on=false`.
 
 ```powershell
 Copy-Item gui_config.example.json gui_config.json
@@ -139,24 +146,24 @@ Copy-Item gui_config.example.json gui_config.json
 
 ### Releases and local packaging (maintainers)
 
-- The version comes from `__version__` in `gomoku_bot/__init__.py` (currently `0.2.0`); changes are tracked in [CHANGELOG.md](CHANGELOG.md).
+- The version comes from `__version__` in `gomoku_bot/__init__.py` (currently `0.3.0`); changes are tracked in [CHANGELOG.md](CHANGELOG.md).
 - Push a version tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
-- The workflow runs on `v*` tag pushes or manual `workflow_dispatch` (supplying an existing tag name). It validates the tag format and that HEAD matches the tag, builds `dist/gomoku-bot-<tag>.zip` from Git-tracked files with `git archive` (for example, tag `v0.2.0` produces `dist/gomoku-bot-v0.2.0.zip`), then uses `softprops/action-gh-release@v2` to create a GitHub Release, upload the source zip and `install.bat`, and generate release notes.
+- The workflow runs on `v*` tag pushes or manual `workflow_dispatch` (supplying an existing tag name). It validates the tag format and that HEAD matches the tag, builds `dist/gomoku-bot-<tag>.zip` from Git-tracked files with `git archive` (for example, tag `v0.3.0` produces `dist/gomoku-bot-v0.3.0.zip`), then uses `softprops/action-gh-release@v2` to create a GitHub Release, upload the source zip and `install.bat`, and generate release notes.
 - Preview a local source archive (never commit `dist/`):
 
 ```powershell
 python scripts/make_release.py
 # Or specify a version:
-python scripts/make_release.py --version 0.2.0-test
+python scripts/make_release.py --version 0.3.0-test
 ```
 
-By default `make_release.py` reads package version `0.2.0` and writes `dist/gomoku-bot-0.2.0.zip`. The archive comes from `git archive HEAD` and contains **only committed, Git-tracked files**; it never includes `engines/`, `profiles/`, `logs/`, `games/`, `dist/`, or `gui_config.json`. Commit new files and create the tag before releasing, or they will not be in the archive.
+By default `make_release.py` reads package version `0.3.0` and writes `dist/gomoku-bot-0.3.0.zip`. The archive comes from `git archive HEAD` and contains **only committed, Git-tracked files**; it never includes `engines/`, `profiles/`, `logs/`, `games/`, `dist/`, or `gui_config.json`. Commit new files and create the tag before releasing, or they will not be in the archive.
 
 <a id="quick-start"></a>
 ## Quick Start
@@ -171,13 +178,40 @@ On Windows you can also double-click `start_gui.bat`, `启动五子棋机器人.
 For a first run:
 
 1. If you copied the example config or used `install.bat`, the GUI preselects **浏览器·单人人机对战** (browser single-player). Without it, the built-in default mode is **浏览器·公开匹配（游客）** (browser public matchmaking as a guest) — note the fair-play and ToS risk.
-2. Choose difficulty and side, then click **▶ 开始** (Start). For multiple games, set “连续局数” above 1 and leave “自动再来一局” checked; check “输一局就停” to stop after a loss.
-3. To play with an account, choose an “账号配置” profile first, then click **登录账号** (Log in) at the top, complete login once, and return to start. Without login, single-player still works as a guest.
+2. Choose difficulty and side on the “基本” tab. For multiple games, open “连续对局” and set the series length above 1 with “自动再来一局” checked; check “输一局就停” to stop after a loss.
+3. To play yourself with suggestions only, open “延迟与提示”, check **仅提示（不落子）**, start, and play your moves in Chrome following the green ring.
+4. To play with an account, choose an “账号配置” profile on the “连续对局” tab first, then click **登录账号** at the top, complete login once, and return to start. Without login, single-player still works as a guest.
 
 <a id="gui"></a>
 ## GUI Modes
 
-The top bar has a mode dropdown, **▶ Start / ■ Stop / Clear log / 登录账号 (Log in)** buttons, and status. The settings panel contains nickname, scripted-opponent name, thinking time (ms), threads, strength, delay min/max, random seed, max moves, Cloudflare wait, single-player difficulty, side, invite URL, plus the v0.2.0 additions **连续局数 (series length), 自动再来一局 (auto-rematch), 输一局就停 (stop on loss), 账号配置 (account profile), and 清除登录 (clear login)**. Below the board is the **stats panel with a “重置战绩” (reset stats) button**. Clicking Start validates and saves the configuration to local `gui_config.json`, restored on the next launch.
+The top bar has a mode dropdown, **▶ Start / ■ Stop / Clear log / 登录账号 (Log in)** buttons, and status. Since v0.3.0 the left settings area is a **three-tab Notebook**:
+
+| Tab | Controls |
+|---|---|
+| **基本** (Basic) | Nickname, scripted-opponent name, thinking time (ms), threads, strength 0–100, delay min/max (s), random seed, max moves, Cloudflare wait (s), single-player difficulty, side, invite URL and Copy |
+| **连续对局** (Series) | Series length, auto-rematch, stop on loss, account-profile dropdown, Clear login |
+| **延迟与提示** (Delay & hints) | Hint-only (do not move), delay distribution, long-think probability 0–1, long-think extra (s), delay schedule (s), always-on-top, sound |
+
+**New P1 controls, config keys, and Tk variables:**
+
+| Tab | Label | Tk variable | Config key | Default |
+|---|---|---|---|---|
+| 延迟与提示 | 仅提示（不落子） | `v_hint_only` | `hint_only` | `false` |
+| 延迟与提示 | 延迟分布 | `v_delay_dist` | `delay_dist` | `uniform` (`uniform` / `fixed` / `normal` / `lognormal`) |
+| 延迟与提示 | 长考概率 0-1 | `v_long_think_prob` | `long_think_prob` | `0.0` |
+| 延迟与提示 | 长考加时 s | `v_long_think_extra` | `long_think_extra` | `0.0` |
+| 延迟与提示 | 延迟序列 s | `v_delay_schedule` | `delay_schedule` | `""` |
+| 延迟与提示 | 窗口置顶 | `v_always_on_top` | `always_on_top` | `false` |
+| 延迟与提示 | 提示音 | `v_sound_on` | `sound_on` | `false` |
+
+The right side contains:
+
+- **Live board**: 15×15 Canvas with column coordinates **A–O** drawn on the top/bottom and row coordinates **1–15** on the left/right. Stones carry small 1-based move numbers; the last-move red dot remains. In hint-only mode a green ring marks the suggested point.
+- **Stats panel**: summary text plus **“重置战绩” (Reset stats), “导出 SGF” (Export SGF), and “复盘上一局” (Replay last game)** buttons.
+- **Log**: run logs, suggested moves, clicked coordinates and move numbers, per-game `GAME` records, and results.
+
+Clicking Start validates and saves the configuration to local `gui_config.json`, restored on the next launch. The status shows `运行中 · 第 n/m 局` (running, game n of m); when the series ends it shows the summary and `第 played/max 局`.
 
 | # | GUI label | CLI subcommand | Behavior | Auto-continuation |
 |---|---|---|---|---|
@@ -193,7 +227,139 @@ The top bar has a mode dropdown, **▶ Start / ■ Stop / Clear log / 登录账�
 
 > **What does “browser-free” mean?** It means Chrome is not launched: Node.js connects directly to gomoku.com over Socket.IO/WebSocket. It is not Playwright's headless Chromium. Browser modes always open a visible, normal Chrome window.
 
-During a series, the status bar shows `运行中 · 第 n/m 局` (running, game n of m). Each game logs its `GAME` record and the updated stats; when the series ends the status includes the summary and `第 played/max 局`.
+**GUI polish details:**
+
+- **Coordinates**: `coord_name(row, col)` maps `col 0..14` to `A..O` and `row 0..14` to `1..15`; **`row=0` is displayed at the top as row 1** (for example, center `(7, 7)` → `H8`). Coordinates are drawn on all four sides of the board.
+- **Move numbers**: 1-based move numbers are drawn on stones in true `moves` order (white text on black stones, black text on white stones); the last-move red dot remains.
+- **Click logs**: automatic clicks log lines such as `落子：H9（第 3 手）` (coordinates from `coord_name`).
+- **Always on top**: checking “窗口置顶” immediately applies `-topmost` to the main window; the setting is applied at startup.
+- **Sound**: with “提示音” enabled, the app plays a system beep on hints and after each game (Windows `winsound.MessageBeep`; silently ignored if unavailable or failing).
+- **DPI awareness**: `main()` enables per-process DPI awareness on Windows (prefers `shcore.SetProcessDpiAwareness(2)`, falls back to `user32.SetProcessDPIAware()`) and sets Tk scaling from the actual screen DPI; failures are silently ignored.
+
+<a id="hint-only"></a>
+## Hint-Only Mode
+
+Check **仅提示（不落子）** on the “延迟与提示” tab (`hint_only=true`, Tk variable `v_hint_only`). The controller then runs in `dry_run` mode:
+
+1. The bot still reads the board and asks Rapfi for the best move, but it **never clicks or places a stone for you**.
+2. The suggested intersection is marked on the main board with a **green ring**: `outline="#00a651"`, width 3, Canvas tag `hint_ring`.
+3. The status bar shows `仅提示：建议 H8（请在 Chrome 窗口落子）` (hint-only: suggested H8, play it in the Chrome window), and the log records `建议落子：H8` (suggested move: H8). If sound is enabled, a beep plays too.
+4. Play the move yourself in the opened Chrome window. When the board position changes, the old hint is cleared; on the next turn the bot computes and shows a new suggestion. **If nobody moves, the bot keeps the current hint and waits indefinitely.**
+5. This mode is intended for browser modes with a visible Chrome window (browser single-player, browser online pages, etc.). Browser-free modes have no visible board and are not a good fit for GUI hints.
+
+The CLI equivalent is `--hint-only`: compute and emit hints only, never click — identical to `--dry-run` (`dry_run = dry_run or hint_only`). Hint events are also written to the per-game event log.
+
+> [!NOTE]
+> Hint-only does not increase playing strength or change the engine search; it simply hands the actual move back to the player. Uncheck it to restore automatic clicks.
+
+<a id="delay-policy"></a>
+## Delay Policies: Distributions, Long Think, and Schedules
+
+Delay is the **target total number of seconds from first detecting “my turn” to the actual move**, including Rapfi's thinking time: if the engine finishes early the controller sleeps until the target, and if thinking already exceeded the target it moves immediately. The opponent's thinking time is not counted. The policy lives in `gomoku_bot/delay_policy.py` and is shared by the GUI and CLI.
+
+**CLI options (new and related):**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--delay-dist` | `None` (falls back to `--delay-mode`, whose default is `uniform`) | Per-move delay distribution: `uniform` / `fixed` / `normal` / `lognormal` |
+| `--delay-min` / `--delay-max` | `0` / unset | Delay range in seconds; when `--delay-max` is unset the upper bound equals the lower bound. Set both for a random range |
+| `--delay-mode` | `uniform` | Legacy interface: `uniform` or `fixed`; `--delay-dist` takes precedence when given |
+| `--long-think-prob` | `0.0` | Probability per move of adding the long-think bonus, 0–1 |
+| `--long-think-extra` | `0.0` | Extra seconds added on a long-think move (≥ 0) |
+| `--delay-schedule` | `""` | Comma-separated per-move delays in seconds, e.g. `"2,1.5,1"`; non-empty overrides the distribution |
+| `--delay-seed` | unset | Random seed; the same seed and same `move_index` sequence reproduce the same delays |
+
+**The four distributions (`DelayPolicy.sample(move_index)`):**
+
+- **`uniform`**: uniform random in `[min_s, max_s]`; when `max_s=None` the upper bound equals `min_s`. This is the original randomized-delay behavior.
+- **`fixed`**: always `min_s`.
+- **`normal`**: Gaussian with mean `(min_s + max_s) / 2` and standard deviation `(max_s - min_s) / 6` (about ±3σ covers the range), **clipped to `[min_s, max_s]`**.
+- **`lognormal`**: log-normal whose log-space mean/std are derived from the range bounds: `mu = (ln lo + ln hi) / 2`, `sigma = (ln hi - ln lo) / 6`. When `min_s <= 0`, the lower bound uses a tiny positive floor (`max(max_s * 1e-3, 1e-9)`); the sample is likewise **clipped to `[min_s, max_s]`**.
+- If the upper bound is not greater than the lower bound (degenerate range), the result is `min_s`.
+
+**Long think:**
+
+- Each move first gets a base value from the distribution or schedule, then with probability `long_think_prob` adds `long_think_extra` seconds.
+- `long_think_prob=0` never adds; `=1` adds on every move; `long_think_extra=0` has no effect.
+- The bonus **is allowed to exceed `delay_max`** (for example, range 0.3–0.8 s plus 0.5 s long-think extra reaches at most 1.3 s when triggered).
+- Even when a non-empty `--delay-schedule` overrides the distribution, the long-think roll still runs and adds `long_think_extra` to the scheduled base value on a hit.
+
+**Delay schedule:**
+
+- `--delay-schedule "2,1.5,1"` accepts comma-separated finite non-negative numbers (ASCII comma and full-width comma are both accepted); blank means no schedule. Invalid text, negatives, empty items, `nan`/`inf` are rejected.
+- `move_index` is **our own move number (0-based)**: the number of our stones already on the board (0 for our first move). The value is `schedule[min(max(move_index, 0), len(schedule)-1)]`: indices are clamped, and the last entry repeats for all later moves.
+- A non-empty schedule **overrides the distribution**, and its base value is **not clamped to `[delay_min, delay_max]`**; long-think extra may still be added afterward.
+
+**Other rules:**
+
+- A position is sampled once on first detecting our turn; engine thinking time counts toward the target. If the engine finishes before the target, the controller sleeps the remainder; if it is already late, it moves immediately.
+- `DelayPolicy` owns a private `random.Random(seed)`; the same seed and call sequence reproduce the same delays. `--delay-seed` affects only the delay sequence, not engine search.
+- Distributions and long-think change pacing only; they **do not change playing strength, search depth, or move choice**.
+- GUI defaults: `delay_min=0.8`, `delay_max=2.5`, `delay_dist="uniform"`, `long_think_prob=0.0`, `long_think_extra=0.0`, `delay_schedule=""`, `delay_seed=42` — a 0.8–2.5 s uniform delay is enabled by default. The GUI controls “延迟分布”, “长考概率 0-1”, “长考加时 s”, and “延迟序列 s” map directly to these keys.
+- The CLI enables no delay by default (`--delay-min 0`, no `--delay-max`, no distribution/schedule/long-think). The new policy is built when `--delay-max`, `--delay-dist`, a non-empty schedule, or a positive long-think parameter is given; otherwise the legacy delay path is unchanged. Invalid delay options report an error (CLI exit code 2).
+- Delay is pacing only — it is not human input simulation and does not guarantee avoiding platform detection.
+
+<a id="records"></a>
+## Game Records, Replay, and SGF/CSV Export
+
+`gomoku_bot/gamerecords.py` persists, reloads, and exports games (pure standard library; no network or engine dependency).
+
+### Per-game JSON records
+
+- **Default directory**: `games/records/` (`games/` is excluded by `.gitignore`).
+- **Filename**: `<YYYYmmdd-HHMMSS>_<mode>_g<index>.json`, for example `20261228-001530_browser-single_g1.json`. Same-second name collisions get `-2`, `-3`, … appended.
+- **Contents** (schema `gomoku-bot/game-record@1`):
+
+```json
+{
+  "schema": "gomoku-bot/game-record@1",
+  "saved_at": "2026-12-28T00:15:30",
+  "record": { "index": 1, "mode": "browser-single", "result": "win", "...": "other GameRecord fields" },
+  "moves": [[7, 7, 1], [7, 8, 2]],
+  "final_state": { "status": "ended", "result": { "outcome": "win", "winner": "me" } }
+}
+```
+
+`moves` is `[[row, col, stone], ...]` (0-based, `stone` 1 Black / 2 White). `final_state` keeps only whitelisted scalar fields and a result summary (no large board grids, DOM, URLs, etc.).
+
+- **GUI**: after every game it attempts to save a record (a failure only logs a warning and never affects the game or stats). “复盘上一局” and “导出 SGF” prefer the most recent record.
+- **CLI**: by default each game is saved and `RECORD=<path>` is printed; with `--export-sgf DIR`, the same stem is also exported as `.sgf` and `SGF=<path>` is printed.
+- `--no-records` skips JSON/SGF saving. **In the current implementation `--no-stats` also skips JSON/SGF saving** (besides disabling persistent stats history). `--export-csv` can still export this run's records at the end of the series.
+- `--records-dir DIR` changes the JSON directory; CLI `--export-sgf DIR` writes each SGF into that directory (same stem as the JSON record, extension `.sgf`).
+
+### Module API
+
+| Function/constant | Purpose |
+|---|---|
+| `SCHEMA` / `RECORDS_DIR` | `gomoku-bot/game-record@1` / default `games/records` |
+| `save_game(record, moves, *, final_state=None, directory=None, saved_at=None)` | Write one replayable JSON document; return `Path` |
+| `list_games(directory=None)` | List valid record summaries, newest first; skip corrupt or wrong-schema files |
+| `load_game(path)` | Read and validate a record; missing/corrupt files raise `ValueError` with a Chinese message |
+| `to_sgf(game)` / `export_sgf(game, out_path)` | Render SGF text / write a UTF-8 `.sgf` file (creating parent directories) |
+| `games_to_csv(games)` / `export_csv(games, out_path)` | Render CSV text / write UTF-8 CSV; accepts saved documents (with `record`) or flat records |
+
+### SGF export
+
+- Format: SGF FF[4]; the root carries `GM[4]` (Gomoku/Renju), `FF[4]`, `CA[UTF-8]`, `AP[gomoku-bot:0.3.0]`, `SZ[15]`, `RU[Freestyle]`, and `DT[YYYY-MM-DD]` from `saved_at` (falling back to `record.time`).
+- Players: `PB` / `PW` map `my_name` / `opponent` according to `my_color`; unknown names fall back to `Black` / `White`.
+- Result: `RE` uses our color plus `+` for a win (`B+` when we are Black, `W+` when White), the opponent's color plus `+` for a loss, `0` for a draw; `unknown` or undecidable results omit `RE`.
+- Moves are written in order as `;B[xy]` / `;W[xy]` with `x = 'a' + col` and `y = 'a' + row` (`row=0` at the top). An empty move list is valid.
+- Normally export the document returned by `save_game` / `load_game` (it carries the replayable `moves` list). A plain `GameRecord` only has an integer move count and cannot produce SGF directly.
+
+### CSV export
+
+Fixed header (one row per game, `None`/missing values become empty cells, lines end with `\n`, UTF-8):
+
+```text
+index,time,mode,my_name,opponent,my_color,result,status,moves,moves_clicked,duration_s,difficulty,winner,loser,error
+```
+
+CLI `--export-csv PATH` exports all games from this series after the series ends and prints `CSV=<path>`. Output order is: per-game `GAME=` plus optional `RECORD=` / `SGF=`, then `SUMMARY=`, `GAMES=`, `RESULT=`, and finally optional `CSV=`. Record/SGF/CSV export failures print `RECORD_ERROR=` / `SGF_ERROR=` / `CSV_ERROR=` and let the game or series continue.
+
+### GUI replay and export
+
+- **复盘上一局 (Replay last game)**: loads the latest record (prefers `_last_record_path` from this run, otherwise the newest `gamerecords.list_games()` entry) and opens a `Toplevel` with a 420×420 Canvas, buttons **“◀ 上一步” (Previous), “下一步 ▶” (Next), “关闭” (Close)**, and a label **`第 k / n 手`**. It starts at the final position `第 n / n 手`; each step redraws the board, coordinates, move numbers, and last-move red dot. With no record, an informational message is shown.
+- **导出 SGF (Export SGF)**: uses the latest record, opens a save dialog (default extension `.sgf`, suggested filename `gomoku_<mode>_g<index>.sgf`), and saves via `export_sgf`; success is logged and shown, missing/corrupt records show an error. Replay and export read only `games/records/`; deleting a record makes that game unavailable for replay/export.
 
 <a id="series"></a>
 ## Continuous Play and Auto-Rematch
@@ -206,9 +372,9 @@ During a series, the status bar shows `运行中 · 第 n/m 局` (running, game 
 | `--auto-rematch` / `--no-auto-rematch` | enabled | Whether to ask for/accept the next game when `--games > 1` |
 | `--stop-on-loss` | off | Stop the series immediately after a recorded loss |
 | `--stats-path PATH` | `games/history.jsonl` | JSONL history file for this run |
-| `--no-stats` | off | Do not read or write persistent stats history (`SUMMARY` still aggregates this run) |
+| `--no-stats` | off | Do not read or write persistent stats history (`SUMMARY` still aggregates this run); also skips JSON/SGF game-record saving |
 
-The equivalent GUI config keys are `games` (default 1), `auto_rematch` (default `true`), and `stop_on_loss` (default `false`), all editable in the settings panel.
+The equivalent GUI config keys are `games` (default 1), `auto_rematch` (default `true`), and `stop_on_loss` (default `false`), on the “连续对局” tab.
 
 **Auto-continuation rules.** Another game starts only when all of these hold:
 
@@ -226,28 +392,15 @@ The equivalent GUI config keys are `games` (default 1), `auto_rematch` (default 
 
 If a private-room rematch is declined, fails, or times out, the series ends; the CLI prints `REMATCH_ERROR=...` and exits with code 1, while the GUI logs the reason. Not continuing because of `--no-auto-rematch` or public mode is a normal stop, not an error.
 
-**Examples:**
-
-```powershell
-# Browser-free private-room self-test: up to 2 games (scripted opponent accepts rematch)
-python -m gomoku_bot.cli selfplay --games 2 --time-ms 300 --max-moves 80
-
-# Browser single-player easy: up to 2 games, keep Black, 0.2-0.5 s random delay
-python -m gomoku_bot.cli single --difficulty easy --side black --games 2 --time-ms 400 --delay-min 0.2 --delay-max 0.5
-
-# Browser single-player extreme: up to 5 games, stop immediately after a loss
-python -m gomoku_bot.cli single --difficulty extreme --side black --games 5 --stop-on-loss
-```
-
 > [!NOTE]
 > `--max-moves` is a per-game move cap. Reaching it ends the game with `max_moves`, which does not trigger auto-continuation, although it still counts as a normal finish (CLI exit code 0). Let games finish naturally to play the full series.
 
 <a id="stats"></a>
 ## Game Statistics
 
-- **Default history file**: `games/history.jsonl` (UTF-8 JSON Lines, append-only; `games/` is excluded by `.gitignore`). The CLI and GUI share this history by default.
-- CLI `--stats-path PATH` overrides the path; `--no-stats` disables persistence and aggregates only the current run in memory.
-- The GUI stats panel loads the default history at startup and refreshes after every game. **重置战绩 (Reset stats)** asks for confirmation and deletes `games/history.jsonl` (irreversible).
+- **Default history file**: `games/history.jsonl` (UTF-8 JSON Lines, append-only; `games/` is excluded by `.gitignore`). The CLI and GUI share this history by default; replayable JSON records live separately under `games/records/`.
+- CLI `--stats-path PATH` overrides the history path; `--no-stats` disables persistence, skips game-record saving, and aggregates only the current run in memory.
+- The GUI stats panel loads the default history at startup and refreshes after every game. **重置战绩 (Reset stats)** asks for confirmation and deletes `games/history.jsonl` (irreversible; replay records under `games/records/` are not deleted).
 
 **Per-game record fields (`GameRecord` / JSONL):**
 
@@ -294,24 +447,29 @@ python -m gomoku_bot.cli single --difficulty extreme --side black --games 5 --st
 
 ```text
 GAME={"index":1,"time":"...","mode":"...","result":"win",...}
+RECORD=games/records/20261228-001530_browser-single_g1.json
+SGF=games/sgf/20261228-001530_browser-single_g1.sgf
 GAME={"index":2,"time":"...","mode":"...","result":"loss",...}
+RECORD=games/records/20261228-001600_browser-single_g2.json
 SUMMARY={"total":...,"wins":...,"losses":...,"draws":...,"unknown":...,"win_rate":...,"streak":...,"best_streak":...,"black":{...},"white":{...},"avg_moves":...,"avg_duration_s":...,"recent":[...]}
 GAMES=[{...game 1...},{...game 2...}]
 RESULT={...legacy final-game result JSON, including final_state...}
+CSV=games/games.csv
 ```
 
-- `GAME=` is printed once per game; `SUMMARY=` aggregates the entire persistent history (or just this run with `--no-stats`); `GAMES=` lists all records from this series; `RESULT=` keeps the historical final-game payload for older scripts.
-- Exit code: 0 when every played game finished as `ended` or `max_moves` and no rematch failed; 1 on `error` / `timeout` / `stopped` or a failed rematch.
+- `GAME=` is printed once per game. `RECORD=` is the per-game JSON path (enabled by default; omitted with `--no-records` or `--no-stats`). `SGF=` appears only with `--export-sgf DIR`.
+- `SUMMARY=` aggregates the entire persistent history (or just this run with `--no-stats`); `GAMES=` lists all records from this series; `RESULT=` keeps the historical final-game payload; `CSV=` appears only with `--export-csv PATH`.
+- Exit code: 0 when every played game finished as `ended` or `max_moves` and no rematch failed; 1 on `error` / `timeout` / `stopped` or a failed rematch; 2 for invalid delay options.
 
 <a id="profiles"></a>
 ## Account Profiles and Single Instance
 
 An **account profile** is the Chrome user-data directory `profiles/<name>`. Login cookies, cache, and Local Storage live there. Using a different profile name gives isolated login data, so multiple gomoku.com accounts can be kept locally.
 
-- Default profile name: `browser_single`. The GUI “账号配置” dropdown lists valid subdirectories under `profiles/` and always includes the default.
+- Default profile name: `browser_single`. The GUI “账号配置” dropdown on the “连续对局” tab lists valid subdirectories under `profiles/` and always includes the default.
 - Names allow only ASCII letters, digits, underscore, and hyphen, length 1–40; path separators, `..`, whitespace, and Windows reserved device names are rejected.
 - **Scope**: in the GUI, the selected account profile applies only to the top-bar **登录账号 (Log in)** button and **single-player mode**. Other browser online modes keep their own fixed directories (`profiles/browser_public`, `profiles/browser_host`, `profiles/browser_join_<name>`, `profiles/browser_selfplay_<name>`, etc.). Browser-free modes do not launch Chrome and do not use account profiles.
-- **Login flow**: select an account profile → click **登录账号** → sign in to gomoku.com in the top-right of the opened Chrome → close that Chrome window → click Start in the GUI. Login data is stored in the selected `profiles/<name>` (ignored by `.gitignore`, never committed) and remembered next time. Single-player logs print the current account or a not-logged-in notice.
+- **Login flow**: select an account profile on the “连续对局” tab → click **登录账号** → sign in to gomoku.com in the top-right of the opened Chrome → close that Chrome window → click Start in the GUI. Login data is stored in the selected `profiles/<name>` (ignored by `.gitignore`, never committed) and remembered next time. Single-player logs print the current account or a not-logged-in notice.
 - **Clear login**: select an account profile and click **清除登录**. After confirmation, the entire `profiles/<name>` directory is deleted (cookies and cache are removed), so you must log in again. It refuses while the bot is running or the profile is busy by Chrome and shows a Chinese message; a missing directory needs no clearing. The deletion is irreversible, so choose the profile carefully.
 
 **Single-instance lock:**
@@ -332,7 +490,7 @@ This project's Rapfi strength is controlled separately by `--time-ms`, `--thread
 
 **Playing with a logged-in account:**
 
-1. While the GUI is idle, choose an “账号配置” profile (default `browser_single`) and click **登录账号** at the top.
+1. While the GUI is idle, choose an “账号配置” profile on the “连续对局” tab (default `browser_single`) and click **登录账号** at the top.
 2. Sign in to gomoku.com from the top-right corner of the Chrome window that opens.
 3. After login succeeds, close that Chrome window and click **▶ 开始** in the GUI.
 4. The account lives in the selected `profiles/<name>` (ignored by `.gitignore`, never committed). Later runs log in automatically. Logs print `当前登录账号：...` (current account) or warn that the bot will play as a guest.
@@ -356,18 +514,6 @@ The CLI equivalent is `--login-wait 60` on a `single` command: it opens Chrome a
 - **Public matchmaking never auto-continues**: each game needs a manual restart/requeue because the next game matches opponents again.
 - Public queues may match a real player immediately. **Check the platform terms and local rules first; this project does not recommend or encourage automation in public online games.** If you proceed, any account restriction, ban, or other consequence is your own responsibility.
 
-<a id="random-delay"></a>
-## Random Delay
-
-The delay is the **total number of seconds from first detecting “my turn” to the actual click**:
-
-1. On first detecting your turn, a target total duration is sampled uniformly from `[delay_min, delay_max]` and the timer starts. With `--delay-mode fixed`, the target is `delay_min`.
-2. Rapfi's thinking time counts toward this budget. If the engine finishes early, the controller sleeps for the remaining time; if thinking already exceeded the target, it clicks immediately.
-3. The opponent's thinking time is not counted. The same position is not sampled or clicked twice.
-4. `--delay-seed` fixes only the delay sequence for reproducible pacing; it does not change the engine's search.
-
-Mind the defaults: **the GUI enables a 0.8–2.5 s delay by default**. The CLI defaults to `--delay-min 0` and no `--delay-max`, so **random delay is off unless `--delay-max` is provided** (with `delay_min <= delay_max`). Delay is pacing only — it is not human input simulation and does not guarantee avoiding platform detection.
-
 <a id="cli"></a>
 ## Command-Line Interface (CLI)
 
@@ -380,17 +526,25 @@ python -m gomoku_bot.cli single --name SingleBot --difficulty extreme --side bla
 # Single-player with a manual-login wait (sign in in the opened Chrome, up to 60 s)
 python -m gomoku_bot.cli single --difficulty extreme --side black --login-wait 60
 
+# P1: normal delay 0.3-0.8 s + 50% chance of +0.5 s long-think + SGF/CSV export (records default to games/records)
+python -m gomoku_bot.cli single --difficulty easy --side black --time-ms 400 --delay-dist normal --delay-min 0.3 --delay-max 0.8 --long-think-prob 0.5 --long-think-extra 0.5 --delay-seed 42 --export-sgf games/sgf --export-csv games/games.csv
+
+# P1: hint-only (never moves), equivalent to --dry-run; hint events go to the event log
+python -m gomoku_bot.cli single --difficulty easy --hint-only
+
+# P1: delay schedule by our move number (move 0: 0.4 s, move 1: 0.6 s, then 0.8 s)
+python -m gomoku_bot.cli single --difficulty easy --side black --delay-min 0.3 --delay-max 0.8 --delay-schedule "0.4,0.6,0.8"
+
 # Single-player series: 2 easy games as Black, 400 ms thinking, 0.2-0.5 s random delay
 python -m gomoku_bot.cli single --difficulty easy --side black --games 2 --time-ms 400 --delay-min 0.2 --delay-max 0.5
 
 # Up to 5 extreme games, stop after the first loss
 python -m gomoku_bot.cli single --difficulty extreme --side black --games 5 --stop-on-loss
 
-# Browser-free private-room self-test: 2 games; or 1 game, custom stats file, no persistence
+# Browser-free private-room self-test: 2 games; custom records dir / no records
 python -m gomoku_bot.cli selfplay --games 2 --time-ms 300 --max-moves 80
-python -m gomoku_bot.cli selfplay --time-ms 300 --max-moves 80
-python -m gomoku_bot.cli selfplay --games 2 --time-ms 300 --max-moves 80 --stats-path logs/my_stats.jsonl
-python -m gomoku_bot.cli selfplay --games 2 --time-ms 300 --max-moves 80 --no-stats
+python -m gomoku_bot.cli selfplay --time-ms 300 --max-moves 80 --records-dir logs/my_records
+python -m gomoku_bot.cli selfplay --time-ms 300 --max-moves 80 --no-records
 
 # Private rooms: browser host / browser join / browser-free host / browser-free join
 python -m gomoku_bot.cli browser-host --name MyBot --time-ms 1500
@@ -409,7 +563,7 @@ python -m gomoku_bot.cli public --name MyBot --time-ms 1500 --threads 2 --delay-
 <a id="configuration"></a>
 ## Configuration and Parameters
 
-GUI settings come from `gui_config.json` (created locally and **not in the repository**). Built-in defaults live in `gomoku_bot/gui_config.py` and contain **18 config keys**. `gui_config.example.json` is an optional preset: it switches to single-player and sets 4 threads. The CLI does not read `gui_config.json`; it uses the CLI defaults below.
+GUI settings come from `gui_config.json` (created locally and **not in the repository**). Built-in defaults live in `gomoku_bot/gui_config.py` and contain **25 config keys**. `gui_config.example.json` is an optional preset: it switches to single-player and sets 4 threads. The CLI does not read `gui_config.json`; it uses the CLI defaults below.
 
 | Config key | CLI option | Default | Meaning |
 |---|---|---|---|
@@ -420,28 +574,44 @@ GUI settings come from `gui_config.json` (created locally and **not in the repos
 | `threads` | `--threads` | `2` | Rapfi threads, ≥ 1; example config presets 4 |
 | `strength` | `--strength` | `100` | Rapfi `INFO STRENGTH`, 0–100 |
 | `delay_min` | `--delay-min` | GUI `0.8`; CLI `0` | Minimum total delay per move in seconds |
-| `delay_max` | `--delay-max` | GUI `2.5`; CLI unset (delay disabled) | Maximum total delay in seconds; must be ≥ `delay_min` |
-| — | `--delay-mode` | GUI always `uniform`; CLI `uniform` | `uniform` samples each move; `fixed` uses `delay_min` |
+| `delay_max` | `--delay-max` | GUI `2.5`; CLI unset (no random range) | Maximum total delay in seconds; must be ≥ `delay_min` |
+| — | `--delay-mode` | GUI unused; CLI `uniform` | Legacy delay mode: `uniform` / `fixed`; kept for compatibility, superseded by `delay_dist` |
 | `delay_seed` | `--delay-seed` | GUI `42`; CLI `None` | RNG seed; blank in the GUI means `None` |
 | `max_moves` | `--max-moves` | `100` | Per-game maximum actual clicks, ≥ 1 |
 | `cf_wait` | `--cf-wait` | `45` | Seconds to wait for a manual Cloudflare checkbox click in the browser |
 | `invite` | `--invite` | `""` | Invite URL for joining a private room; required in GUI join modes |
 | `single_difficulty` | `--difficulty` | `extreme` | Website AI difficulty in single-player: `easy` / `medium` / `hard` / `extreme` |
 | `single_side` | `--side` | `black` | Our color in single-player: `black` / `white` |
-| `games` | `--games` | `1` | Total games in the series, integer ≥ 1 (GUI config key only) |
+| `games` | `--games` | `1` | Total games in the series, integer ≥ 1 |
 | `auto_rematch` | `--auto-rematch` / `--no-auto-rematch` | `true` | Whether to request/accept another game after a normal finish; effective only when `games > 1` |
 | `stop_on_loss` | `--stop-on-loss` | `false` | Stop the series after a recorded loss |
 | `profile` | — (GUI account profile) | `browser_single` | Chrome profile name used by Log in and single-player; non-empty, letters/digits/`_`/`-`, length 1–40 |
+| `hint_only` | `--hint-only` | `false` | Hint-only (do not move): compute and highlight a suggestion without clicking |
+| `delay_dist` | `--delay-dist` | `uniform` | Per-move delay distribution: `uniform` / `fixed` / `normal` / `lognormal` |
+| `long_think_prob` | `--long-think-prob` | `0.0` | Long-think probability, 0–1 |
+| `long_think_extra` | `--long-think-extra` | `0.0` | Extra seconds when long-think triggers, ≥ 0, may exceed `delay_max` |
+| `delay_schedule` | `--delay-schedule` | `""` | Comma-separated per-move delay schedule in seconds; non-empty overrides the distribution |
+| `always_on_top` | — (GUI only) | `false` | Keep the main window always on top |
+| `sound_on` | — (GUI only) | `false` | Play a system beep on hints and at game end (Windows) |
 
 **Other CLI options:**
 
 | Option | Default | Meaning |
 |---|---|---|
+| `--delay-dist` | `None` (falls back to `--delay-mode`) | Per-move distribution `uniform` / `fixed` / `normal` / `lognormal` |
+| `--long-think-prob` | `0.0` | Long-think probability, 0–1 |
+| `--long-think-extra` | `0.0` | Long-think bonus in seconds, ≥ 0 |
+| `--delay-schedule` | `""` | Comma-separated per-move delays in seconds; overrides the distribution |
+| `--hint-only` | off | Compute and emit hints only; never click (same as `--dry-run`) |
+| `--no-records` | off | Do not save replayable per-game JSON (also skips SGF export) |
+| `--records-dir DIR` | `games/records` | Directory for replayable game JSON |
+| `--export-sgf DIR` | unset | After saving each game, also export a same-stem `.sgf` into DIR |
+| `--export-csv PATH` | unset | Export all games from this series as CSV at the end |
 | `--games N` | `1` | Maximum number of games in this series (positive integer) |
 | `--auto-rematch` / `--no-auto-rematch` | enabled | Auto-continue / disable auto-continue when `--games > 1` |
 | `--stop-on-loss` | off | Stop the series after a loss |
 | `--stats-path PATH` | `games/history.jsonl` | JSONL history file path |
-| `--no-stats` | off | Do not read or write persistent stats history |
+| `--no-stats` | off | Do not read/write persistent stats history; also skips JSON/SGF game-record saving |
 | `--engine` | Auto-detect `engines/rapfi/pbrain-rapfi.exe` | Explicit Rapfi executable path |
 | `--profile` | Auto-created under `profiles/` | Chrome user-data-dir for browser modes; CLI `single` uses the fixed `profiles/browser_single` |
 | `--browser-mode` | `auto` | `auto` / `cdp` / `playwright` |
@@ -452,12 +622,12 @@ GUI settings come from `gui_config.json` (created locally and **not in the repos
 | `--poll-interval` | CLI `0.05`; GUI `0.08` | Page/protocol polling interval in seconds |
 | `--confirm-timeout` | `5.0` | Seconds to wait for move confirmation |
 | `--start-timeout` | `300.0` | Seconds to wait for the game to start |
-| `--click-delay` | `0.0` | Fixed pre-click sleep when randomized delay is not enabled |
+| `--click-delay` | `0.0` | Fixed pre-click sleep when no delay policy is active |
 | `--dry-run` | off | Print engine suggestions without moving; stop manually |
 | `--log-dir` | `logs/` | CLI log directory |
 | `--verbose` | off | Emit DEBUG logs |
 
-The GUI validates configuration before saving. A missing or corrupt file falls back to defaults; an invalid individual field falls back alone (invalid delay bounds fall back as a pair), and unknown keys are ignored. `games` accepts integer values ≥ 1; `auto_rematch` / `stop_on_loss` accept booleans plus `0/1`, `true/false`, `yes/no`, `on/off`, `是/否`, and similar spellings; an invalid `profile` falls back to `browser_single`. Validation errors are in Chinese.
+The GUI validates configuration before saving. A missing or corrupt file falls back to defaults; an invalid individual field falls back alone (invalid delay bounds fall back as a pair), and unknown keys are ignored. `games` accepts integer values ≥ 1; `hint_only` / `always_on_top` / `sound_on` / `auto_rematch` / `stop_on_loss` accept booleans plus `0/1`, `true/false`, `yes/no`, `on/off`, `是/否`, and similar spellings; `delay_dist` must be `uniform` / `fixed` / `normal` / `lognormal`; `long_think_prob` is in 0–1; `long_think_extra` ≥ 0; `delay_schedule` must be blank or comma-separated finite non-negative numbers; an invalid `profile` falls back to `browser_single`. Validation errors are in Chinese.
 
 <a id="structure"></a>
 ## Project Structure
@@ -465,10 +635,12 @@ The GUI validates configuration before saving. A missing or corrupt file falls b
 ```text
 gomoku-bot/
 ├─ gomoku_bot/
-│  ├─ __init__.py          Package version (__version__ = "0.2.0")
+│  ├─ __init__.py          Package version (__version__ = "0.3.0")
 │  ├─ board.py             Board constants/helpers (15×15, row/col, 0/1/2)
-│  ├─ engine.py            Persistent Rapfi subprocess wrapper (Gomocup/Piskvork protocol)
-│  ├─ controller.py        Single-game state machine: start, color/turn, engine, delay, confirm move
+│  ├─ engine.py            Persistent Rapfi wrapper (Gomocup/Piskvork protocol, auto-restart retry)
+│  ├─ controller.py        Single-game state machine: turn/color, engine, delay policy, hint events, confirm move
+│  ├─ delay_policy.py      Per-move delay policy (uniform/fixed/normal/lognormal, long think, schedule)
+│  ├─ gamerecords.py       Game JSON save/load, replay data, SGF and CSV export
 │  ├─ session.py           GameRecord / SeriesRunner: records and continuation policy
 │  ├─ stats.py             normalize_result / StatsStore / summaries (games/history.jsonl)
 │  ├─ profiles.py          Account-profile directories, busy detection, GUI single-instance lock
@@ -477,9 +649,9 @@ gomoku-bot/
 │  ├─ headless_client.mjs  Dependency-free Node 22 gomoku.com protocol client
 │  ├─ headless.py          Python wrapper (JSON-lines subprocess bridge)
 │  ├─ headless_site.py     HeadlessClient -> controller site interface adapter
-│  ├─ gui.py               Tkinter GUI (9 modes, series, stats panel, account profiles, login)
-│  ├─ gui_config.py        18 config defaults, validation, atomic gui_config.json I/O
-│  └─ cli.py               CLI (continuous play, GAME/SUMMARY/GAMES/RESULT)
+│  ├─ gui.py               Tkinter GUI (3-tab Notebook, hint highlight, stats, replay window, SGF export)
+│  ├─ gui_config.py        25 config defaults, validation, atomic gui_config.json I/O
+│  └─ cli.py               CLI (delay policy, hint-only, records/export, GAME/SUMMARY/GAMES/RESULT)
 ├─ scripts/
 │  ├─ setup_engine.py      Download and install the official Rapfi release
 │  ├─ create_shortcut.ps1  Create the “五子棋机器人” desktop shortcut
@@ -487,30 +659,36 @@ gomoku-bot/
 │  ├─ engine_smoke.py      Rapfi smoke test
 │  └─ headless_smoke.py    Two-client private-room protocol smoke test
 ├─ tests/
-│  ├─ test_controller.py   Controller and delay tests
-│  ├─ test_engine.py       Rapfi wrapper tests (needs the engine)
-│  ├─ test_gui_config.py   GUI 18-key config validation/persistence tests
+│  ├─ test_controller.py   Controller, delay-policy integration, and hint-event tests
+│  ├─ test_engine.py       Rapfi wrapper and auto-restart/retry tests (needs engine, 25 tests)
+│  ├─ test_gui_config.py   GUI 25-key config validation/persistence tests
 │  ├─ test_headless.py     Offline bridge tests + live private-room network tests
 │  ├─ test_stats.py        Result normalization, StatsStore, and summary tests
 │  ├─ test_session.py      GameRecord, SeriesRunner, and continuation-policy tests
 │  ├─ test_profiles.py     Account-profile management and GUI lock tests
-│  ├─ test_cli_session.py  CLI series, arguments, and output tests
+│  ├─ test_cli_session.py  CLI series, arguments, record/SGF/CSV output tests
 │  ├─ test_release_assets.py Installer, shortcut, release workflow, and CHANGELOG tests
+│  ├─ test_delay_policy.py Delay distributions, long think, schedule parsing, reproducibility tests
+│  ├─ test_gamerecords.py  Game JSON save/load, SGF and CSV export tests
 │  ├─ probe_site.py        Online-page probe script
 │  ├─ probe_single.py      Single-player-page probe script
 │  └─ manual/
 │     ├─ gui_smoke.py         GUI baseline acceptance (real Tk/Chrome)
 │     ├─ gui_single_smoke.py  GUI single-player acceptance (real Tk/Chrome)
 │     ├─ p0_acceptance.py     P0 manual acceptance (series/stats panel/profiles/GUI lock)
+│     ├─ p1_acceptance.py     P1 manual acceptance (hint-only/delay policies/replay export/GUI polish)
 │     └─ README.md             Manual QA notes
 ├─ docs/
 │  └─ screenshot.png       GUI screenshot
+├─ games/                  Generated at runtime (gitignored)
+│  ├─ history.jsonl        Stats history (StatsStore)
+│  └─ records/             Replayable game JSON (<time>_<mode>_g<index>.json)
 ├─ .github/workflows/
-│  ├─ ci.yml               CI: 8 engine-free, network-free test files
+│  ├─ ci.yml               CI: 10 engine-free, network-free test files
 │  └─ release.yml          Release: tag-triggered packaging and GitHub Release
 ├─ install.bat             Windows one-click install (deps, Rapfi, config, shortcut)
-├─ CHANGELOG.md            Keep a Changelog history (v0.2.0 / v0.1.0)
-├─ gui_config.example.json Optional GUI preset (18 keys)
+├─ CHANGELOG.md            Keep a Changelog history (v0.3.0 / v0.2.0 / v0.1.0)
+├─ gui_config.example.json Optional GUI preset (25 keys)
 ├─ requirements.txt        Python dependencies
 ├─ start_gui.bat           Windows GUI launcher
 ├─ 启动五子棋机器人.bat      Windows GUI launcher
@@ -520,7 +698,7 @@ gomoku-bot/
 ```
 
 > [!NOTE]
-> The repository **does not contain** `engines/`, `profiles/`, `logs/`, `games/`, `dist/`, or `gui_config.json`. These are local runtime state, login cookies, downloaded third-party binaries, local stats, build artifacts, and local configuration. They are excluded by `.gitignore`; never commit them.
+> The repository **does not contain** `engines/`, `profiles/`, `logs/`, `games/`, `dist/`, or `gui_config.json`. These are local runtime state, login cookies, downloaded third-party binaries, local stats/replay records, build artifacts, and local configuration. They are excluded by `.gitignore`; never commit them.
 
 <a id="how-it-works"></a>
 ## How It Works
@@ -531,11 +709,13 @@ flowchart LR
         GUI["Tkinter GUI<br/>gomoku_bot/gui.py"]
         CLI["CLI<br/>gomoku_bot/cli.py"]
     end
-    CFG["gui_config.py<br/>18 config keys / validation / atomic I/O"]
+    CFG["gui_config.py<br/>25 config keys / validation / atomic I/O"]
     PROF["profiles.py<br/>account profiles / busy detection / GUI lock"]
     SESS["SeriesRunner / StatsStore<br/>continuation policy / games/history.jsonl"]
-    CTRL["BotController<br/>single-game state · delay · click confirmation"]
-    ENG["RapfiEngine<br/>persistent process / BOARD protocol"]
+    DELAY["DelayPolicy<br/>distributions · long think · schedule"]
+    REC["gamerecords.py<br/>replay JSON · SGF · CSV"]
+    CTRL["BotController<br/>single-game state · delay · hint-only · click confirmation"]
+    ENG["RapfiEngine<br/>persistent process / BOARD protocol / auto-restart"]
     subgraph ADAPTERS["Site adapters"]
         SINGLE["SinglePlayerSite<br/>Chrome CDP + DOM"]
         ONLINE["GomokuSite<br/>window.socket + DOM + rematch"]
@@ -547,8 +727,13 @@ flowchart LR
     GUI --> CFG
     GUI --> PROF
     GUI --> SESS
+    GUI --> DELAY
+    GUI --> REC
     CLI --> SESS
+    CLI --> DELAY
+    CLI --> REC
     SESS --> CTRL
+    DELAY --> CTRL
     CTRL --> ENG
     CTRL --> SINGLE
     CTRL --> ONLINE
@@ -558,18 +743,20 @@ flowchart LR
     HEADLESS --> PAGE2
 ```
 
-### Series, stats, and account profiles
+### Hint-only, delay policies, and game records
 
-- **One controller per game**: `SeriesRunner` owns series records and continuation decisions. Each game creates a fresh `BotController` and event log (CLI: `events_<mode>_<stamp>_g<index>.jsonl`; GUI: `events_gui_<stamp>_g<index>.jsonl`). After a game, the adapter's final state is normalized into a win/loss/draw/unknown and a `GameRecord` is created; when persistence is enabled it is appended to `StatsStore`.
-- **Continuation policy**: `SeriesRunner.should_continue(rec)` checks stop requests, the game limit, `stop_on_loss`, and finish status (`error` / `timeout` / `stopped` / `max_moves` stop the series). The CLI/GUI then combine this with `auto_rematch` to call rematch/restart. Public matchmaking never auto-continues.
-- **Stats storage**: `StatsStore` appends UTF-8 JSONL. Reads skip blank, corrupt, or non-object lines so one bad line never hides the rest of history. `summary()` aggregates chronologically; `reset()` deletes the default history file.
-- **Account profiles**: `profiles.py` validates profile names and confines Chrome user-data directories to `profiles/<name>`. `profile_busy()` checks `SingletonLock` / `lockfile` and Windows Chrome/Edge command lines. `acquire_gui_lock()` uses an exclusive local TCP port for the GUI single-instance lock.
+- **Hint-only**: the GUI passes `hint_only` as `BotController(dry_run=...)` and receives `hint` events through `on_event`. In `dry_run` the controller only computes and emits `{"event":"hint","row":r,"col":c,...}` without calling `site.click_cell`. One hint is emitted per position; the board is recalculated after the position changes.
+- **Delay policies**: `DelayPolicy` owns a private RNG. On first detecting our turn, `BotController` samples the target with `move_index` equal to our own stones already on the board and reuses the existing sleep-until-target logic. Without `delay_policy`, the legacy `delay_min/max/mode/seed` path is unchanged.
+- **Game records**: `SeriesRunner.record_game` creates a `GameRecord`; the CLI/GUI pass `GameRecord.to_dict()` and the real `moves` to `gamerecords.save_game`. `list_games` returns only schema-valid files, newest first; `load_game` validates structure for replay/SGF.
+- **Series and stats**: `SeriesRunner.should_continue(rec)` checks stop requests, the game limit, `stop_on_loss`, and finish status (`error` / `timeout` / `stopped` / `max_moves` stop the series). The CLI/GUI combine this with `auto_rematch` to call rematch/restart. `StatsStore` appends UTF-8 JSONL and skips corrupt lines when loading; `summary()` aggregates chronologically.
+- **Account profiles**: `profiles.py` validates names and confines Chrome user-data directories to `profiles/<name>`. `profile_busy()` checks `SingletonLock` / `lockfile` and Windows Chrome/Edge command lines. `acquire_gui_lock()` uses an exclusive local TCP port for the GUI single-instance lock.
 
 ### Rapfi: the BOARD protocol
 
 - `RapfiEngine` starts **one persistent child process**, sends `START 15` and waits for `OK`, then sends `INFO RULE 0`, `INFO TIMEOUT_TURN <ms>`, `INFO THREAD_NUM <n>`, and `INFO STRENGTH <0-100>`.
 - For every move it sends the whole position in real play order as `BOARD x,y,side ... DONE`: `x=col`, `y=row`, and `side` is relative to the engine (`1`=self, `2`=opponent). Rapfi treats the first record as Black, so play order and Black/White alternation must be correct.
 - `BOARD ... DONE` starts the search immediately and returns one bare `x,y` line. `MESSAGE` / `DEBUG` / `INFO` / `ERROR` are diagnostics; only a whole line matching `int,int` counts as a move, so coordinates inside log text are never mistaken for the answer.
+- v0.3.0 auto-restart and retry are covered in [Reliability](#reliability).
 
 ### Browser online page: CDP + `window.socket`
 
@@ -593,6 +780,24 @@ flowchart LR
 - Rematch requires both sides to agree: after `rematch-requested`, the other side sends `rematch` to accept. The scripted opponent accepts automatically; the client then polls `state()` until `status=="in_game"` and `gameActive`.
 - The protocol state machine was adapted from the MIT-licensed [anxi78/dsh-gomoku](https://github.com/anxi78/dsh-gomoku); the original copyright and source notice are kept in the header of `headless_client.mjs`.
 
+<a id="reliability"></a>
+## Reliability: Engine Auto-Restart and Error Screenshots
+
+**Rapfi child auto-recovery:**
+
+- `RapfiEngine.best_move()` treats these recoverable failures as reasons to clean up the old child, call `start()` again, and **retry the same position once**:
+  - the child already exited before the call (and the engine had been started before);
+  - `EngineIOError`, `BrokenPipeError`, `ConnectionError`, `EOFError`, `OSError`, or similar pipe/process failures while writing or reading;
+  - search timeout `EngineTimeout` (the hung process is aborted).
+- **Only one retry**: after the first failure the engine restarts and retries; if the retry fails too, the exception propagates to the caller (with a note containing the original failure and restart count), so it never restarts in a loop. If the process was already dead before the call, that pre-call restart consumes the retry budget and no second restart follows.
+- **Protocol errors are not retried**: an out-of-board or occupied point, `UNKNOWN`, or an engine `ERROR` line while the process is alive raises `EngineProtocolError` / `EngineError` without restarting. Only a process that actually died is treated as a transport failure.
+- **Observability**: `restart_count` (automatic restarts, default 0, +1 per automatic restart), `last_restart_reason` (most recent reason string), and `pid` (live child PID, or `None` when no child is running). Every automatic restart logs a WARNING on `logging.getLogger("gomoku_bot.engine")`. `EngineIOError` is the new transport-failure exception type.
+- **Thread safety and close semantics**: `best_move` holds an `RLock`; internal restart re-enters safely without deadlock. After an explicit `close()` the engine stays closed: `best_move()` raises `EngineError` and never auto-restarts; call `start()` explicitly. With a healthy live process, behavior and performance are unchanged.
+
+**GUI error screenshots:**
+
+- When the worker catches an exception, if the current browser adapter exposes a `page` object, the GUI makes a best-effort `page.screenshot(path=logs/error_gui_<YYYYmmdd_HHMMSS>.png)` call. Success is logged; failures (no page, no browser, screenshot error) only log a warning and never hide the original error. This is a diagnostic aid only; browser-free modes produce no screenshot.
+
 <a id="testing"></a>
 ## Testing
 
@@ -601,11 +806,19 @@ flowchart LR
 ```powershell
 $env:GOMOKU_HEADLESS_NETWORK = "0"
 $env:GOMOKU_HEADLESS_PUBLIC = "0"
-python -m pytest tests/test_controller.py tests/test_gui_config.py tests/test_headless.py tests/test_stats.py tests/test_session.py tests/test_profiles.py tests/test_cli_session.py tests/test_release_assets.py -q
+python -m pytest tests/test_controller.py tests/test_gui_config.py tests/test_headless.py tests/test_stats.py tests/test_session.py tests/test_profiles.py tests/test_cli_session.py tests/test_release_assets.py tests/test_delay_policy.py tests/test_gamerecords.py -q
 ```
 
 - No Rapfi and no gomoku.com connection are needed; Node 22 must be installed locally.
-- Local result: **601 passed, 3 skipped** (engine-free, network-free settings). The skipped tests are the default-off live private-room tests and the opt-in public-queue probe.
+- Local result: **1059 passed, 3 skipped** (engine-free, network-free settings). The skipped tests are the default-off live private-room tests and the opt-in public-queue probe.
+
+### Rapfi engine tests (need the engine)
+
+```powershell
+python -m pytest tests/test_engine.py -q
+```
+
+- Requires Rapfi installed via `python scripts/setup_engine.py`; local result **25 passed**, covering normal moves, auto-restart/retry after killing the child, a single retry on repeated failure, `restart_count`/`pid`, and close semantics.
 
 ### Full local suite (needs Rapfi and network)
 
@@ -613,7 +826,7 @@ python -m pytest tests/test_controller.py tests/test_gui_config.py tests/test_he
 python -m pytest -q
 ```
 
-The full local suite requires Rapfi installed via `python scripts/setup_engine.py` and allows the live private-room tests in `tests/test_headless.py` to contact gomoku.com. The public-queue probe still requires `GOMOKU_HEADLESS_PUBLIC=1`. Full-suite pass counts depend on the local engine, network, and site state, so this document records only the offline result above.
+The full local suite requires Rapfi installed via `python scripts/setup_engine.py` and allows the live private-room tests in `tests/test_headless.py` to contact gomoku.com. The public-queue probe still requires `GOMOKU_HEADLESS_PUBLIC=1`. Full-suite pass counts depend on the local engine, network, and site state, so this document records only the offline and engine results above.
 
 ### CI workflow
 
@@ -622,7 +835,7 @@ The full local suite requires Rapfi installed via `python scripts/setup_engine.p
 - `ubuntu-latest`, Python `3.12` / `3.13` matrix, Node.js 22.
 - `pip install -r requirements.txt`; **no engine download and no browser install**.
 - Syntax checks: `node --check gomoku_bot/headless_client.mjs` and `python -m py_compile gomoku_bot/*.py scripts/setup_engine.py`.
-- Sets `GOMOKU_HEADLESS_NETWORK=0` and `GOMOKU_HEADLESS_PUBLIC=0`, then runs the offline subset of 8 files: `test_controller.py`, `test_gui_config.py`, `test_headless.py`, `test_stats.py`, `test_session.py`, `test_profiles.py`, `test_cli_session.py`, and `test_release_assets.py`.
+- Sets `GOMOKU_HEADLESS_NETWORK=0` and `GOMOKU_HEADLESS_PUBLIC=0`, then runs the offline subset of 10 files: `test_controller.py`, `test_gui_config.py`, `test_headless.py`, `test_stats.py`, `test_session.py`, `test_profiles.py`, `test_cli_session.py`, `test_release_assets.py`, `test_delay_policy.py`, and `test_gamerecords.py`.
 
 ### Manual GUI acceptance (real Tk + Chrome, local only)
 
@@ -632,10 +845,24 @@ python tests/manual/gui_single_smoke.py --fresh
 python tests/manual/p0_acceptance.py --fresh
 ```
 
-The first two scripts launch real Tk windows and Chrome (single-player/private-room flows). They are not part of the default pytest run and do not run in CI; see `tests/manual/README.md`. `p0_acceptance.py` is the v0.2.0 P0 manual acceptance script: it exclusively drives real Tk + Chrome to verify two consecutive games, the stats panel, account-profile controls, and the single-instance lock (it redirects QA config/stats into `logs/` without touching real history or login data; see the script header for usage). There are also `scripts/engine_smoke.py` (Rapfi smoke test) and `scripts/headless_smoke.py` (two-client private-room protocol smoke test).
+- The first two verify baseline GUI and single-player flows; `p0_acceptance.py` verifies P0 series, stats panel, account-profile controls, and the single-instance lock. They are not part of the default pytest run and do not run in CI; see `tests/manual/README.md` and each script header.
+- `p1_acceptance.py` is the v0.3.0 P1 manual acceptance script: run `python tests/manual/p1_acceptance.py --fresh` to verify hint-only, delay policies, the replay window, SGF export, and related P1 behavior (it exclusively drives real Tk + Chrome, is not part of the default pytest run, and does not run in CI; see the script header).
+- There are also `scripts/engine_smoke.py` (Rapfi smoke test) and `scripts/headless_smoke.py` (two-client private-room protocol smoke test).
 
 <a id="faq"></a>
 ## FAQ
+
+**I checked “仅提示（不落子）” and the bot does nothing. Why?**
+That is intentional. It computes a suggestion, draws a green ring, and reports the coordinate in the status bar/log without clicking. Play the move yourself in the opened Chrome window; if you do not move, it keeps the suggestion and waits. Uncheck it to restore automatic moves.
+
+**Delay distribution / long think / schedule has no effect.**
+Check: (1) the CLI needs a delay range (e.g. `--delay-min 0.3 --delay-max 0.8`) or a positive long-think value / non-empty schedule; by default CLI delay is off. (2) A non-empty `--delay-schedule` overrides the distribution, but long think still adds its bonus on a hit. (3) No visible bonus occurs when `--long-think-prob` is 0 or `--long-think-extra` is 0. (4) The GUI already has a default 0.8–2.5 s uniform delay; configure distribution/long-think/schedule on the “延迟与提示” tab.
+
+**Where are records, replay, and export?**
+Default `games/records/`. The GUI “复盘上一局” steps through the latest record and “导出 SGF” saves a `.sgf` file. The CLI writes `RECORD=` per game by default and supports `--export-sgf DIR` and `--export-csv PATH`. `--no-records` or `--no-stats` skips JSON/SGF saving; `games/` is excluded by `.gitignore`.
+
+**What happens if Rapfi crashes?**
+The next `best_move()` cleans up, restarts, and retries the same position once; `restart_count` increments with a WARNING log. A second failure raises. After an explicit `close()` there is no automatic restart until `start()` is called. Out-of-board/occupied protocol errors with a live process do not trigger a restart.
 
 **The GUI says Rapfi is missing. What now?**
 Run `python scripts/setup_engine.py`, or use `install.bat`. Confirm `engines/rapfi/pbrain-rapfi.exe` exists. Offline tests do not need the engine.
@@ -644,7 +871,7 @@ Run `python scripts/setup_engine.py`, or use `install.bat`. Confirm `engines/rap
 Check: (1) whether the mode supports auto-continuation (public matchmaking does not); (2) whether the game finished naturally with `ended` (`max_moves`, `error`, `timeout`, and `stopped` do not continue); (3) whether “输一局就停” was checked and the game was lost; (4) whether a private-room opponent agreed to rematch (a decline or timeout ends the series). The log reports the reason.
 
 **Where is the stats file and how do I clear it?**
-Default `games/history.jsonl`, ignored by `.gitignore`. The GUI “重置战绩” button deletes it after confirmation, or you can remove it manually while the app is closed. CLI users can choose another path with `--stats-path` or disable persistence with `--no-stats`.
+Default `games/history.jsonl`, ignored by `.gitignore`. The GUI “重置战绩” button deletes it after confirmation, or you can remove it manually while the app is closed. CLI users can choose another path with `--stats-path` or disable persistence with `--no-stats` (which also skips JSON/SGF records). Replay records live separately under `games/records/` and are not deleted by a stats reset.
 
 **Why do I see “已经有一个窗口在运行了” or “Chrome 配置目录正被占用”?**
 The GUI has a single-instance lock; a second launch reports that a window is already running. Close the old window first. If a Chrome profile is held by another bot/login window, close that window or select a different “账号配置” profile. For concurrent CLI runs, give each instance a different `--profile`.
@@ -665,12 +892,16 @@ Click the verification checkbox manually in the Chrome window that opened. `cf_w
 `extreme` selects the website AI's difficulty, not this project's engine strength. Increase `--time-ms` and `--threads`, and keep `--strength 100`. The site's extreme AI itself uses Rapfi WASM; the model first load takes about 1–3 seconds and each AI move about 1–6 seconds.
 
 **Does random delay prevent detection?**
-There is no such guarantee. Delay only paces each move. Using automation in public online games violates the platform terms; use single-player or private rooms with informed consent.
+There is no such guarantee. Delay policies only pace each move. Using automation in public online games violates the platform terms; use single-player or private rooms with informed consent.
 
 <a id="limitations"></a>
 ## Limitations, Fair Play, and Terms of Service
 
-- **Windows first**: `install.bat`, the desktop shortcut, browser paths, Chrome profiles, and CDP launch logic target Windows; other platforms need their own Chrome/engine adaptation.
+- **Hint-only never moves for you**: in the GUI hint-only mode the player must make every move in the Chrome window; if nobody moves, the bot keeps waiting with the current suggestion. It does not increase playing strength; it hands control of the move back to the player.
+- **Delay policies change pacing only**: distributions, long think, and schedules do not change engine strength, search, or move choice. A non-empty `delay_schedule` overrides the distribution and is not clamped to min/max; long-think extra may exceed `delay_max`. Delay is not human simulation and does not guarantee evading detection.
+- **Replay depends on local records**: GUI replay and SGF export read the latest record in `games/records/` (or the latest from this run); deleting or corrupting records removes that replay/export history. CLI writes no records with `--no-records` or `--no-stats`.
+- **Engine auto-retry is once only**: a second failure propagates; after `close()` call `start()` explicitly; out-of-board/occupied protocol errors with a live process are not retried. GUI error screenshots are best-effort and may not exist in browser-free modes or when capture fails.
+- **Windows first**: `install.bat`, desktop shortcut, DPI awareness, sound (`winsound`), browser paths, Chrome profiles, and CDP launch logic target Windows; other platforms need their own Chrome/engine adaptation, and sound is silently skipped when unavailable.
 - **One-click install is Windows-only**: `install.bat` relies on `cmd` and PowerShell. Python and Node.js must already be installed and on `PATH`. The first installation needs network access for dependencies and Rapfi.
 - **Public matchmaking never auto-continues**: `public` / `browser-public` require a manual restart/requeue for every game.
 - **Browser online rematch depends on the opponent and page**: `browser-host` / `browser-join` and similar modes click “Play Again / Accept rematch”, which requires the opponent's consent. A decline, timeout, changed page button, or Cloudflare challenge makes rematch fail and ends the series.
@@ -680,8 +911,7 @@ There is no such guarantee. Delay only paces each move. Using automation in publ
 - **Site AI difficulty is not engine strength**: `extreme` in single-player is the website AI's level. This project's Rapfi strength is controlled by `time_ms`, `threads`, and `strength`.
 - **Public matchmaking plays real people**: obey the gomoku.com Terms of Service. The platform prohibits AI, bots, and automated scripts in public online games. Public matchmaking may lead to restrictions or a ban; you assume the risk.
 - **Private rooms need informed consent**: play only with informed friends or your own test clients. Do not use the bot to harass strangers.
-- **Random delay is not stealth**: it changes move pacing only. It does not change the automated nature of the client and does not promise to evade detection.
-- **Local state is not tracked**: `engines/` (third-party binaries), `profiles/` (login cookies/browser state), `logs/` (run logs), `games/` (stats), `dist/` (local build artifacts), and `gui_config.json` are excluded by `.gitignore` and are not in the repository. Do not commit them. Release archives likewise contain only Git-tracked files and omit these local contents.
+- **Local state is not tracked**: `engines/` (third-party binaries), `profiles/` (login cookies/browser state), `logs/` (run logs), `games/` (stats history and `games/records/` replay records), `dist/` (local build artifacts), and `gui_config.json` are excluded by `.gitignore` and are not in the repository. Do not commit them. Release archives likewise contain only Git-tracked files and omit these local contents.
 
 <a id="license"></a>
 ## License and Credits

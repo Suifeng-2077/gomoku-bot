@@ -16,5 +16,12 @@
   "games": 1,
   "auto_rematch": true,
   "stop_on_loss": false,
-  "profile": "browser_single"
+  "profile": "browser_single",
+  "hint_only": false,
+  "delay_dist": "uniform",
+  "long_think_prob": 0.0,
+  "long_think_extra": 0.0,
+  "delay_schedule": "",
+  "always_on_top": false,
+  "sound_on": false
 }

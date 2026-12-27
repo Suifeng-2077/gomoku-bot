@@ -19,15 +19,18 @@ import logging
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Dict, Optional, Tuple
 
+from . import gamerecords
 from .board import BLACK, EMPTY, WHITE
 from .controller import BotController
+from .delay_policy import DISTRIBUTIONS as DELAY_DISTRIBUTIONS, DelayPolicy, parse_schedule
 from .gui_config import load_config, save_config, validate_config
 from .headless_site import HeadlessSite
 from .profiles import (
@@ -67,6 +70,12 @@ _BROWSER_REMATCH_MODES = ("browser-host", "browser-join", "browser-selfplay")
 _HEADLESS_REMATCH_MODES = ("selfplay", "host", "join")
 _PUBLIC_MODES = ("public", "browser-public")
 
+#: 棋盘坐标：列 A–O（col 0=A … col 14=O），行 1–15（row 0 在最上方 = 第 1 行，row 14 在最下方 = 第 15 行）。
+COLUMN_LETTERS = "ABCDEFGHIJKLMNO"
+BOARD_PIXELS = 420
+BOARD_MARGIN = 32          # 棋盘四周给坐标标签留出的像素
+HINT_COLOR = "#00a651"     # 仅提示模式的绿色建议圆环
+
 
 # --------------------------------------------------------------------------- #
 # 纯函数：战绩文本 / 错误翻译
@@ -77,6 +86,66 @@ def _shorten(text: str, limit: int = 200) -> str:
     if len(flat) > limit:
         return flat[: limit - 1] + "…"
     return flat
+
+
+def coord_name(row: int, col: int) -> str:
+    """把 0-based ``(row, col)`` 转成棋盘坐标名，例如天元 ``(7, 7)`` → ``"H8"``。
+
+    * 列：``col`` 0..14 → ``A``..``O``（左→右）；
+    * 行：``row`` 0..14 → ``1``..``15``（``row=0`` 在最上方显示为第 1 行）。
+
+    越界或非整数抛中文 ``ValueError``。记录、日志、复盘与测试共用这一套命名。
+    """
+    if isinstance(row, bool) or isinstance(col, bool):
+        raise ValueError(f"棋盘坐标必须是整数：row={row!r}, col={col!r}")
+    try:
+        r = int(row)
+        c = int(col)
+    except (TypeError, ValueError):
+        raise ValueError(f"棋盘坐标必须是整数：row={row!r}, col={col!r}") from None
+    if not (0 <= r < 15 and 0 <= c < 15):
+        raise ValueError(f"棋盘坐标越界：row={row!r}, col={col!r}（合法范围 0..14）")
+    return f"{COLUMN_LETTERS[c]}{r + 1}"
+
+
+def _safe_coord(row: Any, col: Any) -> str:
+    """coord_name 的不抛异常版本（给日志/状态栏用）：非法坐标退回 ``(row,col)``。"""
+    try:
+        return coord_name(row, col)
+    except Exception:
+        return f"({row},{col})"
+
+
+def _enable_windows_dpi_awareness() -> Optional[str]:
+    """Windows：进程级开启 Per-Monitor DPI 感知（shcore 优先，退回 user32）。失败忽略。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            return "shcore.SetProcessDpiAwareness(2)"
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+                return "user32.SetProcessDPIAware()"
+            except Exception:
+                return None
+    except Exception:
+        return None
+
+
+def _apply_tk_dpi_scaling(root: tk.Tk) -> None:
+    """Windows：按实际屏幕 DPI 设置 Tk 缩放（pixels-per-point = dpi/72）。仅 main() 调用，失败忽略。"""
+    if sys.platform != "win32":
+        return
+    try:
+        px_per_inch = float(root.winfo_fpixels("1i"))
+        if px_per_inch > 0:
+            root.tk.call("tk", "scaling", px_per_inch / 72.0)
+    except Exception:
+        pass
 
 
 def format_stats_text(summary: Optional[Dict[str, Any]]) -> str:
@@ -168,9 +237,10 @@ class QueueHandler(logging.Handler):
 class GomokuGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("五子棋自动机器人 v0.1")
-        self.root.geometry("1080x760")
-        self.root.minsize(980, 680)
+        self.root.title("五子棋自动机器人 v0.3.0")
+        # Tall enough for the 420px board + stats panel + a readable log area.
+        self.root.geometry("1120x900")
+        self.root.minsize(1000, 820)
         self.q: "queue.Queue[tuple]" = queue.Queue()
         self.stop_event = threading.Event()
         self.worker: Optional[threading.Thread] = None
@@ -178,12 +248,34 @@ class GomokuGui:
         self._last_board_key: Any = None
         self._current_game_idx = 0
         self._series_total = 1
+        # P1：棋盘提示点 / 最近一帧棋盘视图（提示到达时用同一帧重绘）/ 最近记录 / 复盘窗口。
+        self._hint: Optional[Tuple[int, int]] = None
+        self._view_board: Any = None
+        self._view_last: Any = None
+        self._view_moves: Any = None
+        self._last_record_path: Optional[str] = None
+        self._run_hint_only = False
+        self._review_win: Optional[tk.Toplevel] = None
+        self._review_canvas: Optional[tk.Canvas] = None
+        self._review_label_var: Optional[tk.StringVar] = None
+        self._review_info_var: Optional[tk.StringVar] = None
+        self._review_btn_prev: Any = None
+        self._review_btn_next: Any = None
+        self._review_moves: list = []
+        self._review_pos = 0
 
         self.cfg = load_config()
+        self._run_hint_only = bool(self.cfg.get("hint_only", False))
         # 战绩存储：默认 games/history.jsonl（与 CLI 共用同一份历史）。
         self.stats = StatsStore(DEFAULT_STATS_PATH)
         self._build_vars()
         self._build_ui()
+        # P1：窗口置顶配置在启动时生效，并在勾选框变化时实时切换。
+        try:
+            self.v_always_on_top.trace_add("write", lambda *_: self._apply_topmost())
+        except Exception:
+            pass
+        self._apply_topmost()
         self._setup_logging()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_queue)
@@ -216,6 +308,14 @@ class GomokuGui:
         self.v_stop_on_loss = tk.BooleanVar(value=bool(cfg.get("stop_on_loss", False)))
         profile = str(cfg.get("profile") or DEFAULT_PROFILE)
         self.v_profile = tk.StringVar(value=profile)
+        # P1：仅提示 / 延迟策略 / 窗口体验。
+        self.v_hint_only = tk.BooleanVar(value=bool(cfg.get("hint_only", False)))
+        self.v_delay_dist = tk.StringVar(value=str(cfg.get("delay_dist", "uniform")))
+        self.v_long_think_prob = tk.StringVar(value=str(cfg.get("long_think_prob", 0.0)))
+        self.v_long_think_extra = tk.StringVar(value=str(cfg.get("long_think_extra", 0.0)))
+        self.v_delay_schedule = tk.StringVar(value=str(cfg.get("delay_schedule", "")))
+        self.v_always_on_top = tk.BooleanVar(value=bool(cfg.get("always_on_top", False)))
+        self.v_sound_on = tk.BooleanVar(value=bool(cfg.get("sound_on", False)))
         self.v_stats_text = tk.StringVar(value=self._initial_stats_text())
         self.v_status = tk.StringVar(value="空闲")
 
@@ -232,15 +332,37 @@ class GomokuGui:
         self.btn_stop.pack(side="left", padx=4)
         ttk.Button(top, text="清空日志", command=self._clear_log).pack(side="left", padx=4)
         ttk.Button(top, text="登录账号", command=self._on_login).pack(side="left", padx=4)
-        ttk.Label(top, textvariable=self.v_status, foreground="#0b5394").pack(side="right")
+        # Status line gets its own row so long messages (e.g. end summary) are
+        # never clipped by the window edge.
+        status_row = ttk.Frame(self.root, padding=(10, 0, 10, 4))
+        status_row.pack(fill="x")
+        self.lbl_status = ttk.Label(status_row, textvariable=self.v_status, foreground="#0b5394", anchor="w")
+        self.lbl_status.pack(side="left", fill="x", expand=True)
 
         body = ttk.Frame(self.root, padding=(10, 0, 10, 8))
         body.pack(fill="both", expand=True)
-        left = ttk.LabelFrame(body, text="设置", padding=8)
+        left = ttk.LabelFrame(body, text="设置", padding=6)
         left.pack(side="left", fill="y", padx=(0, 8))
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True)
 
+        # P1：设置项变多，左侧改为分页；所有控件仍是 self.v_* 属性，QA 可直接访问。
+        self.notebook = ttk.Notebook(left)
+        self.notebook.pack(fill="both", expand=True)
+        tab_basic = ttk.Frame(self.notebook, padding=6)
+        tab_series = ttk.Frame(self.notebook, padding=6)
+        tab_delay = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(tab_basic, text="基本")
+        self.notebook.add(tab_series, text="连续对局")
+        self.notebook.add(tab_delay, text="延迟与提示")
+
+        def _add_entry(parent: ttk.Frame, row: int, label: str, var: tk.Variable) -> ttk.Entry:
+            ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            entry = ttk.Entry(parent, textvariable=var, width=18)
+            entry.grid(row=row, column=1, sticky="we", pady=2, padx=(8, 0))
+            return entry
+
+        # ---- 页 1：基本（原 14 键对应的全部旧控件 + 人机难度/先后手/邀请链接） ----
         rows = [
             ("昵称", self.v_name), ("脚本对手名", self.v_opponent),
             ("思考时间 ms", self.v_time), ("线程数", self.v_threads),
@@ -249,72 +371,113 @@ class GomokuGui:
             ("最多手数", self.v_max_moves), ("CF 等待 s", self.v_cf_wait),
         ]
         for i, (label, var) in enumerate(rows):
-            ttk.Label(left, text=label).grid(row=i, column=0, sticky="w", pady=3)
-            ttk.Entry(left, textvariable=var, width=18).grid(row=i, column=1, sticky="we", pady=3, padx=(8, 0))
+            _add_entry(tab_basic, i, label, var)
         r = len(rows)
-        ttk.Label(left, text="人机难度").grid(row=r, column=0, sticky="w", pady=3)
-        ttk.Combobox(left, textvariable=self.v_difficulty, values=["easy", "medium", "hard", "extreme"],
+        ttk.Label(tab_basic, text="人机难度").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Combobox(tab_basic, textvariable=self.v_difficulty, values=["easy", "medium", "hard", "extreme"],
                      state="readonly", width=16).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
         r += 1
-        ttk.Label(left, text="先后手").grid(row=r, column=0, sticky="w", pady=3)
-        ttk.Combobox(left, textvariable=self.v_side, values=["black", "white"],
+        ttk.Label(tab_basic, text="先后手").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Combobox(tab_basic, textvariable=self.v_side, values=["black", "white"],
                      state="readonly", width=16).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
         r += 1
-        ttk.Label(left, text="邀请链接").grid(row=r, column=0, sticky="w", pady=3)
-        ttk.Entry(left, textvariable=self.v_invite, width=18).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
-        ttk.Button(left, text="复制", width=5, command=self._copy_invite).grid(row=r, column=2, sticky="w", pady=3, padx=(4, 0))
+        ttk.Label(tab_basic, text="邀请链接").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Entry(tab_basic, textvariable=self.v_invite, width=18).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
+        ttk.Button(tab_basic, text="复制", width=5, command=self._copy_invite).grid(row=r, column=2, sticky="w", pady=3, padx=(4, 0))
+        hint_basic = (
+            "提示：\n"
+            "• 浏览器模式会弹出真实 Chrome 窗口，可在窗口里看棋盘；遇到 Cloudflare 验证页请手动点一下勾选框。\n"
+            "• 用账号打人机：到【连续对局】页选【账号配置】并点上方【登录账号】，在弹出的 Chrome 里登录一次并关闭，再点开始。\n"
+            "• 延迟最小/最大 s 是每手总等待范围（含思考时间）；分布/长考/序列见【延迟与提示】页。\n"
+            "• 公开匹配会打真人，注意平台条款风险；自测/私人房不碰陌生人。"
+        )
+        ttk.Label(tab_basic, text=hint_basic, wraplength=270, justify="left", foreground="#555").grid(
+            row=r + 1, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
 
-        # ---- P0：连续对局与账号配置 ----
-        r += 1
-        ttk.Label(left, text="连续局数").grid(row=r, column=0, sticky="w", pady=3)
-        ttk.Entry(left, textvariable=self.v_games, width=18).grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
-        r += 1
-        ttk.Checkbutton(left, text="自动再来一局", variable=self.v_auto_rematch).grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=2
+        # ---- 页 2：连续对局与账号配置（P0） ----
+        ttk.Label(tab_series, text="连续局数").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(tab_series, textvariable=self.v_games, width=18).grid(row=0, column=1, sticky="we", pady=3, padx=(8, 0))
+        ttk.Checkbutton(tab_series, text="自动再来一局", variable=self.v_auto_rematch).grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=3
         )
-        r += 1
-        ttk.Checkbutton(left, text="输一局就停", variable=self.v_stop_on_loss).grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=2
+        ttk.Checkbutton(tab_series, text="输一局就停", variable=self.v_stop_on_loss).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=3
         )
-        r += 1
-        ttk.Label(left, text="账号配置").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Label(tab_series, text="账号配置").grid(row=3, column=0, sticky="w", pady=3)
         profile_values = list_profiles(ROOT)
         current_profile = self.v_profile.get().strip()
         if current_profile and current_profile not in profile_values:
             profile_values = sorted(set(profile_values) | {current_profile})
-        self.profile_box = ttk.Combobox(left, textvariable=self.v_profile, values=profile_values,
+        self.profile_box = ttk.Combobox(tab_series, textvariable=self.v_profile, values=profile_values,
                                         state="readonly", width=16)
-        self.profile_box.grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
-        ttk.Button(left, text="清除登录", width=8, command=self._on_clear_profile).grid(
-            row=r, column=2, sticky="w", pady=3, padx=(4, 0)
+        self.profile_box.grid(row=3, column=1, sticky="we", pady=3, padx=(8, 0))
+        ttk.Button(tab_series, text="清除登录", width=8, command=self._on_clear_profile).grid(
+            row=3, column=2, sticky="w", pady=3, padx=(4, 0)
+        )
+        hint_series = (
+            "连续对局：\n"
+            "• 连续局数 >1 且勾选【自动再来一局】时，一局正常结束后自动开下一局（公开匹配不续局）；勾选【输一局就停】则输棋后不再续局。\n"
+            "• 异常/超时/被停止/达到最多手数的局不会自动续局。\n"
+            "账号配置：\n"
+            "• 每个配置是一套独立的 Chrome 登录数据，只作用于【登录账号】与【单人人机】模式。\n"
+            "• 【清除登录】会删除所选配置的 Cookie/缓存，下次需要重新登录；请先关闭占用它的 Chrome 窗口。"
+        )
+        ttk.Label(tab_series, text=hint_series, wraplength=270, justify="left", foreground="#555").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(10, 0)
         )
 
-        hint = (
-            "提示：\n"
-            "• 浏览器模式会弹出真实 Chrome 窗口，可在窗口里看棋盘和落子。\n"
-            "• 遇到 Cloudflare 验证页，请在 Chrome 里手动点一下勾选框。\n"
-            "• 想用登录账号打人机：先选好【账号配置】并点上方【登录账号】，在弹出的 Chrome 里登录一次并关闭窗口，再点开始。\n"
-            "• 连续局数 >1 且勾选【自动再来一局】时，一局结束后自动开下一局（公开匹配不续局）；勾选【输一局就停】则输棋后不再续局。\n"
-            "• 延迟 min/max 是每手从轮到我到点击的总秒数范围，思考时间算在内。\n"
-            "• 公开匹配会打真人，注意平台条款风险；自测/私人房不碰陌生人。"
+        # ---- 页 3：延迟策略与提示（P1） ----
+        ttk.Checkbutton(tab_delay, text="仅提示（不落子）", variable=self.v_hint_only).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=3
         )
-        ttk.Label(left, text=hint, wraplength=285, justify="left", foreground="#555").grid(
-            row=r + 1, column=0, columnspan=3, sticky="w", pady=(12, 0)
+        ttk.Label(tab_delay, text="延迟分布").grid(row=1, column=0, sticky="w", pady=3)
+        self.delay_dist_box = ttk.Combobox(tab_delay, textvariable=self.v_delay_dist,
+                                           values=list(DELAY_DISTRIBUTIONS), state="readonly", width=16)
+        self.delay_dist_box.grid(row=1, column=1, sticky="we", pady=3, padx=(8, 0))
+        _add_entry(tab_delay, 2, "长考概率 0-1", self.v_long_think_prob)
+        _add_entry(tab_delay, 3, "长考加时 s", self.v_long_think_extra)
+        _add_entry(tab_delay, 4, "延迟序列 s", self.v_delay_schedule)
+        ttk.Checkbutton(tab_delay, text="窗口置顶", variable=self.v_always_on_top).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=3
         )
+        ttk.Checkbutton(tab_delay, text="提示音", variable=self.v_sound_on).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=3
+        )
+        hint_delay = (
+            "延迟策略（每手从轮到我到落子的目标总秒数，思考时间算在内）：\n"
+            "• 分布：uniform=区间均匀；fixed=固定取最小；normal=正态截断；lognormal=对数正态截断。\n"
+            "• 长考概率 0-1：按概率额外加上【长考加时 s】；长考加时为 0 则不起作用。\n"
+            "• 延迟序列：逗号分隔的秒数（如 2,1.5,1），按我方第 n 手取固定值、越界沿用最后一个；非空时忽略分布。\n"
+            "仅提示（不落子）：\n"
+            "• 机器人只计算并在棋盘上用绿环标出建议落点，不会替你点击；请自己在 Chrome 窗口落子。\n"
+            "• 状态栏显示「仅提示：建议 H8（请在 Chrome 窗口落子）」，日志记录「建议落子：H8」。"
+        )
+        ttk.Label(tab_delay, text=hint_delay, wraplength=270, justify="left", foreground="#555").grid(
+            row=7, column=0, columnspan=3, sticky="w", pady=(10, 0)
+        )
+        for tab in (tab_basic, tab_series, tab_delay):
+            tab.columnconfigure(1, weight=1)
 
         board_frame = ttk.LabelFrame(right, text="实时棋盘", padding=6)
         board_frame.pack(fill="x")
-        self.canvas = tk.Canvas(board_frame, width=420, height=420, bg="#dcb35c", highlightthickness=0)
+        self.canvas = tk.Canvas(board_frame, width=BOARD_PIXELS, height=BOARD_PIXELS, bg="#dcb35c", highlightthickness=0)
         self.canvas.pack()
         self._draw_board(None)
 
         stats_frame = ttk.LabelFrame(right, text="战绩", padding=(8, 4))
         stats_frame.pack(fill="x", pady=(8, 0))
-        self.btn_reset_stats = ttk.Button(stats_frame, text="重置战绩", command=self._on_reset_stats)
-        self.btn_reset_stats.pack(side="right", padx=(8, 0))
         self.lbl_stats = ttk.Label(stats_frame, textvariable=self.v_stats_text, justify="left", anchor="w",
-                                   foreground="#0b5394", wraplength=560)
-        self.lbl_stats.pack(side="left", fill="x", expand=True)
+                                   foreground="#0b5394", wraplength=620)
+        self.lbl_stats.pack(side="top", fill="x")
+        stats_btns = ttk.Frame(stats_frame)
+        stats_btns.pack(side="top", fill="x", pady=(4, 0))
+        self.btn_reset_stats = ttk.Button(stats_btns, text="重置战绩", command=self._on_reset_stats)
+        self.btn_reset_stats.pack(side="right", padx=(6, 0))
+        self.btn_export_sgf = ttk.Button(stats_btns, text="导出 SGF", command=self._on_export_sgf)
+        self.btn_export_sgf.pack(side="right", padx=(6, 0))
+        self.btn_review = ttk.Button(stats_btns, text="复盘上一局", command=self._on_review_last)
+        self.btn_review.pack(side="right", padx=(6, 0))
 
         log_frame = ttk.LabelFrame(right, text="日志", padding=6)
         log_frame.pack(fill="both", expand=True, pady=(8, 0))
@@ -329,15 +492,57 @@ class GomokuGui:
         root_logger.addHandler(QueueHandler(self.q))
 
     # ---------------------------------------------------------------- board
-    def _draw_board(self, board, last_move=None) -> None:
-        c = self.canvas
+    @staticmethod
+    def _normalize_move_list(moves: Any) -> list:
+        """把快照/记录里的 moves 统一成 [(row, col, stone), ...]（容忍 dict/list/tuple；非法项丢弃）。"""
+        out: list = []
+        if not isinstance(moves, (list, tuple)):
+            return out
+        for item in moves:
+            try:
+                if isinstance(item, dict):
+                    r, c = int(item["row"]), int(item["col"])
+                    stone = int(item.get("stone", item.get("stoneType", 0)) or 0)
+                else:
+                    r, c, stone = int(item[0]), int(item[1]), int(item[2])
+            except Exception:
+                continue
+            out.append((r, c, stone))
+        return out
+
+    def _draw_board(self, board, last_move=None, moves=None) -> None:
+        """重绘主棋盘；``moves`` 为按落子顺序的 (row, col, stone) 列表（可 None），用于在棋子上标手数。"""
+        self._paint_board(self.canvas, board, last_move=last_move, moves=moves, hint=self._hint)
+
+    def _paint_board(self, canvas: tk.Canvas, board, last_move=None, moves=None, hint=None) -> None:
+        """把棋盘画到任意 Canvas（主棋盘与复盘窗口共用）。
+
+        * 列坐标 A–O 画在棋盘上、下两侧（col0=A … col14=O）；
+        * 行坐标 1–15 画在左、右两侧（row0=1 在最上方，row14=15 在最下方）；
+        * ``moves``（按落子顺序的 (row, col, stone)）在每个棋子上用小号数字标出第几手（1-based）；
+          最后一手的中心红点保留（红点在下、手数叠印在上）；
+        * ``hint=(row, col)`` 时在该交叉点画绿色圆环（仅提示模式的建议落点）。
+        """
+        c = canvas
         c.delete("all")
-        size = 420
-        margin = 24
+        size = BOARD_PIXELS
+        margin = BOARD_MARGIN
         step = (size - 2 * margin) / 14.0
+        grid_end = margin + 14 * step
+        label_font = ("Arial", 8)
+        num_font = ("Arial", 7, "bold")
 
         def pt(row: int, col: int):
             return margin + col * step, margin + row * step
+
+        # ---- 坐标：列 A–O（上/下），行 1–15（左/右） ----
+        for i in range(15):
+            x, _ = pt(0, i)
+            c.create_text(x, margin - 13, text=COLUMN_LETTERS[i], fill="#5b3a1a", font=label_font, tags=("coord",))
+            c.create_text(x, grid_end + 13, text=COLUMN_LETTERS[i], fill="#5b3a1a", font=label_font, tags=("coord",))
+            _, y = pt(i, 0)
+            c.create_text(margin - 14, y, text=str(i + 1), fill="#5b3a1a", font=label_font, tags=("coord",))
+            c.create_text(grid_end + 14, y, text=str(i + 1), fill="#5b3a1a", font=label_font, tags=("coord",))
 
         for i in range(15):
             x0, y0 = pt(i, 0)
@@ -353,13 +558,15 @@ class GomokuGui:
             radius = step * 0.42
             for r in range(15):
                 for col in range(15):
-                    stone = int(board[r][col]) if r < len(board) and col < len(board[r]) else 0
+                    try:
+                        stone = int(board[r][col]) if r < len(board) and col < len(board[r]) else 0
+                    except Exception:
+                        stone = 0
                     if stone not in (BLACK, WHITE):
                         continue
                     x, y = pt(r, col)
                     fill = "#111111" if stone == BLACK else "#f5f5f5"
-                    outline = "#000000"
-                    c.create_oval(x - radius, y - radius, x + radius, y + radius, fill=fill, outline=outline, width=1)
+                    c.create_oval(x - radius, y - radius, x + radius, y + radius, fill=fill, outline="#000000", width=1)
             if last_move:
                 try:
                     lr, lc = int(last_move["row"]), int(last_move["col"])
@@ -367,7 +574,26 @@ class GomokuGui:
                     c.create_oval(x - 3, y - 3, x + 3, y + 3, fill="#e53935", outline="")
                 except Exception:
                     pass
-        c.create_text(size - 6, 10, text="15×15", anchor="ne", fill="#5b3a1a", font=("Arial", 8))
+        # ---- 手数（1-based，按 moves 顺序）：黑子白字、白子黑字；最后一手红点在下、数字在上 ----
+        for idx, (mr, mc, mstone) in enumerate(self._normalize_move_list(moves), start=1):
+            if not (0 <= mr < 15 and 0 <= mc < 15):
+                continue
+            x, y = pt(mr, mc)
+            number_color = "#ffffff" if mstone == BLACK else "#111111"
+            try:
+                c.create_text(x, y, text=str(idx), fill=number_color, font=num_font, tags=("move_number",))
+            except Exception:
+                pass
+        # ---- 仅提示：绿色圆环 ----
+        if hint is not None:
+            try:
+                hr, hc = int(hint[0]), int(hint[1])
+                if 0 <= hr < 15 and 0 <= hc < 15:
+                    x, y = pt(hr, hc)
+                    ring = step * 0.52
+                    c.create_oval(x - ring, y - ring, x + ring, y + ring, outline=HINT_COLOR, width=3, tags=("hint_ring",))
+            except Exception:
+                pass
 
     # ----------------------------------------------------------------- log
     def _log(self, text: str) -> None:
@@ -393,6 +619,266 @@ class GomokuGui:
             self._log("已复制邀请链接到剪贴板")
         except Exception as exc:
             self._log(f"复制失败：{exc}")
+
+    # --------------------------------------------------- P1 window / sound
+    def _apply_topmost(self) -> None:
+        """把【窗口置顶】勾选状态同步到 Tk 窗口（``-topmost``）；任何失败静默。"""
+        try:
+            want = bool(self.v_always_on_top.get())
+        except Exception:
+            want = False
+        try:
+            self.root.attributes("-topmost", want)
+        except Exception:
+            pass
+
+    def _play_sound(self) -> None:
+        """【提示音】勾选时播放系统提示音（Windows ``winsound.MessageBeep``）；无 winsound/失败静默。"""
+        try:
+            if not bool(self.v_sound_on.get()):
+                return
+        except Exception:
+            return
+        try:
+            import winsound
+
+            winsound.MessageBeep()
+        except Exception:
+            pass
+
+    def _save_error_screenshot(self, browser_site: Any, logger: logging.Logger) -> Optional[str]:
+        """worker 异常时尽力保存一张 Chrome 截图到 ``logs/error_gui_<ts>.png``；失败只写日志、绝不抛出。"""
+        if browser_site is None:
+            return None
+        try:
+            page = getattr(browser_site, "page", None)
+            if page is None:
+                return None
+            shot = getattr(page, "screenshot", None)
+            if not callable(shot):
+                return None
+            logs_dir = Path(ROOT) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            out_path = logs_dir / f"error_gui_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            res = shot(path=str(out_path))
+            if isinstance(res, (bytes, bytearray)) and not out_path.exists():
+                out_path.write_bytes(bytes(res))  # 极少数实现只返回字节不落盘
+            if out_path.exists():
+                logger.info("异常截图已保存：%s", out_path)
+                return str(out_path)
+            if isinstance(res, str) and res:
+                logger.info("异常截图已保存：%s", res)
+                return res
+            logger.warning("异常截图未生成：page.screenshot 没有写出文件")
+        except Exception as shot_exc:
+            try:
+                logger.warning("保存异常截图失败（忽略）：%s", shot_exc)
+            except Exception:
+                pass
+        return None
+
+    # ----------------------------------------------------- records / review
+    def _latest_record_path(self) -> Optional[Path]:
+        """最近一局记录文件：优先 ``self._last_record_path``，否则 ``gamerecords.list_games()`` 的最新一条。"""
+        last = getattr(self, "_last_record_path", None)
+        if last:
+            try:
+                candidate = Path(last)
+                if candidate.is_file():
+                    return candidate
+            except Exception:
+                pass
+        try:
+            games = gamerecords.list_games()
+        except Exception as exc:
+            logging.getLogger("gomoku_bot.gui").warning("读取对局记录列表失败：%s", exc)
+            return None
+        if isinstance(games, list) and games:
+            first = games[0] if isinstance(games[0], dict) else None
+            raw_path = first.get("path") if first else None
+            if raw_path:
+                try:
+                    candidate = Path(raw_path)
+                    if candidate.is_file():
+                        return candidate
+                except Exception:
+                    pass
+        return None
+
+    def _on_export_sgf(self) -> None:
+        """把最近一局记录经 ``gamerecords.export_sgf`` 导出为 SGF（用户选择保存路径）。"""
+        path = self._latest_record_path()
+        if path is None:
+            messagebox.showinfo(
+                "导出 SGF",
+                "还没有可导出的对局记录：先下完一局（记录保存在 games/records/）。",
+                parent=self.root,
+            )
+            return
+        try:
+            game = gamerecords.load_game(path)
+        except Exception as exc:
+            messagebox.showerror("导出 SGF", f"读取对局记录失败：{exc}", parent=self.root)
+            self._log(f"导出 SGF 失败：读取记录失败：{exc}")
+            return
+        record = game.get("record") if isinstance(game.get("record"), dict) else {}
+        mode_slug = str(record.get("mode") or "game")
+        safe_mode = re.sub(r"[^A-Za-z0-9_-]+", "_", mode_slug).strip("_") or "game"
+        index = record.get("index")
+        initial = f"gomoku_{safe_mode}_g{index if index is not None else 1}.sgf"
+        try:
+            out = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="导出 SGF",
+                defaultextension=".sgf",
+                initialfile=initial,
+                filetypes=[("SGF 棋谱", "*.sgf"), ("所有文件", "*.*")],
+            )
+        except Exception as exc:
+            self._log(f"打开保存对话框失败：{exc}")
+            return
+        if not out:
+            self._log("已取消导出 SGF")
+            return
+        try:
+            dest = gamerecords.export_sgf(game, out)
+        except Exception as exc:
+            messagebox.showerror("导出 SGF", f"导出 SGF 失败：{exc}", parent=self.root)
+            self._log(f"导出 SGF 失败：{exc}")
+            return
+        self._log(f"已导出 SGF：{dest}")
+        try:
+            messagebox.showinfo("导出 SGF", f"已导出 SGF：\n{dest}", parent=self.root)
+        except Exception:
+            pass
+
+    def _on_review_last(self) -> None:
+        """打开复盘窗口回放最近一局（优先 ``_last_record_path``，否则最新记录文件）。"""
+        path = self._latest_record_path()
+        if path is None:
+            messagebox.showinfo(
+                "复盘上一局",
+                "还没有可复盘的对局记录：先下完一局（记录保存在 games/records/）。",
+                parent=self.root,
+            )
+            return
+        try:
+            game = gamerecords.load_game(path)
+        except Exception as exc:
+            messagebox.showerror("复盘上一局", f"读取对局记录失败：{exc}", parent=self.root)
+            self._log(f"复盘失败：读取记录出错：{exc}")
+            return
+        try:
+            self._open_review_window(game, path)
+        except Exception as exc:
+            logging.getLogger("gomoku_bot.gui").exception("打开复盘窗口失败：%s", exc)
+            messagebox.showerror("复盘上一局", f"打开复盘窗口失败：{exc}", parent=self.root)
+
+    def _open_review_window(self, game: Dict[str, Any], path: Optional[Path] = None) -> tk.Toplevel:
+        """创建复盘 Toplevel：420x420 Canvas + 「◀ 上一步」「下一步 ▶」「关闭」+ 标签 ``第 k / n 手``。
+
+        默认显示终局（第 n / n 手）：点「◀ 上一步」逐步回退，「下一步 ▶」前进；每步都重建棋盘、
+        手数与最后一手红点。已有复盘窗口会先关闭再重建。
+        """
+        old = getattr(self, "_review_win", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except Exception:
+                pass
+        record = game.get("record") if isinstance(game.get("record"), dict) else {}
+        moves = self._normalize_move_list(game.get("moves"))
+        n = len(moves)
+        win = tk.Toplevel(self.root)
+        win.title(f"复盘上一局 · {record.get('mode') or '对局'} · 共 {n} 手")
+        try:
+            win.geometry("520x580")
+            win.transient(self.root)
+        except Exception:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self._review_close)
+        self._review_win = win
+        self._review_moves = moves
+        self._review_pos = n
+        self._review_label_var = tk.StringVar(master=win, value=f"第 {n} / {n} 手")
+        try:
+            duration = float(record.get("duration_s") or 0.0)
+        except Exception:
+            duration = 0.0
+        info = (
+            f"{record.get('my_name') or '?'} vs {record.get('opponent') or '?'} · 我={record.get('my_color') or '-'} · "
+            f"结果={record.get('result') or 'unknown'} · 手数={n} · 耗时={duration:.1f}s"
+        )
+        if path is not None:
+            info += f" · {Path(path).name}"
+        self._review_info_var = tk.StringVar(master=win, value=info)
+        ttk.Label(win, textvariable=self._review_info_var, foreground="#0b5394", wraplength=490, justify="left").pack(
+            fill="x", padx=10, pady=(8, 4)
+        )
+        canvas = tk.Canvas(win, width=BOARD_PIXELS, height=BOARD_PIXELS, bg="#dcb35c", highlightthickness=0)
+        canvas.pack(padx=10, pady=4)
+        self._review_canvas = canvas
+        bar = ttk.Frame(win, padding=(10, 6))
+        bar.pack(fill="x")
+        self._review_btn_prev = ttk.Button(bar, text="◀ 上一步", command=lambda: self._review_step(-1))
+        self._review_btn_prev.pack(side="left")
+        ttk.Label(bar, textvariable=self._review_label_var, foreground="#0b5394").pack(side="left", padx=12)
+        self._review_btn_next = ttk.Button(bar, text="下一步 ▶", command=lambda: self._review_step(1))
+        self._review_btn_next.pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="关闭", command=self._review_close).pack(side="right")
+        self._review_show(n)
+        return win
+
+    def _review_show(self, k: int) -> None:
+        """复盘窗口显示前 k 手（0≤k≤n）：重建棋盘/手数/最后手红点，更新「第 k / n 手」标签与按钮可用态。"""
+        win = getattr(self, "_review_win", None)
+        canvas = getattr(self, "_review_canvas", None)
+        if win is None or canvas is None:
+            return
+        moves = list(getattr(self, "_review_moves", []) or [])
+        n = len(moves)
+        k = max(0, min(n, int(k)))
+        self._review_pos = k
+        board = [[EMPTY] * 15 for _ in range(15)]
+        for r, c, stone in moves[:k]:
+            if 0 <= r < 15 and 0 <= c < 15 and stone in (BLACK, WHITE):
+                board[r][c] = stone
+        last = None
+        if k > 0:
+            lr, lc, _ = moves[k - 1]
+            last = {"row": lr, "col": lc}
+        self._paint_board(canvas, board, last_move=last, moves=moves[:k], hint=None)
+        try:
+            if self._review_label_var is not None:
+                self._review_label_var.set(f"第 {k} / {n} 手")
+            if self._review_btn_prev is not None:
+                self._review_btn_prev.configure(state="normal" if k > 0 else "disabled")
+            if self._review_btn_next is not None:
+                self._review_btn_next.configure(state="normal" if k < n else "disabled")
+        except Exception:
+            pass
+
+    def _review_step(self, delta: int) -> None:
+        """复盘前进/后退 ``delta`` 手（越界自动夹取到 0..n）。"""
+        self._review_show(int(getattr(self, "_review_pos", 0)) + int(delta))
+
+    def _review_close(self) -> None:
+        """关闭复盘窗口并清理引用（可重复调用）。"""
+        win = getattr(self, "_review_win", None)
+        self._review_win = None
+        self._review_canvas = None
+        self._review_label_var = None
+        self._review_info_var = None
+        self._review_btn_prev = None
+        self._review_btn_next = None
+        self._review_moves = []
+        self._review_pos = 0
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
 
     # --------------------------------------------------------------- stats
     def _initial_stats_text(self) -> str:
@@ -521,6 +1007,15 @@ class GomokuGui:
         self.running = True
         self._current_game_idx = 0
         self._series_total = int(cfg.get("games", 1) or 1)
+        self._run_hint_only = bool(cfg.get("hint_only", False))
+        # 新的一次运行：清掉上一局残留的提示/手数视图，并让【窗口置顶】立即生效。
+        self._hint = None
+        self._view_board = None
+        self._view_last = None
+        self._view_moves = None
+        self._last_board_key = None
+        self._draw_board(None)
+        self._apply_topmost()
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.v_status.set("运行中…")
@@ -530,6 +1025,12 @@ class GomokuGui:
             f"连续对局：共 {cfg['games']} 局；自动再来一局={'开' if cfg.get('auto_rematch') else '关'}；"
             f"输一局就停={'开' if cfg.get('stop_on_loss') else '关'}；"
             f"账号配置={cfg.get('profile') or DEFAULT_PROFILE}"
+        )
+        self._log(
+            f"延迟与提示：仅提示={'开' if cfg.get('hint_only') else '关'}；分布={cfg.get('delay_dist')}；"
+            f"长考概率={cfg.get('long_think_prob')}；长考加时={cfg.get('long_think_extra')}s；"
+            f"延迟序列={cfg.get('delay_schedule') or '（无）'}；"
+            f"窗口置顶={'开' if cfg.get('always_on_top') else '关'}；提示音={'开' if cfg.get('sound_on') else '关'}"
         )
         self._refresh_stats_text()
         self.worker = threading.Thread(target=self._worker, args=(worker_cfg,), daemon=True)
@@ -621,6 +1122,14 @@ class GomokuGui:
             "auto_rematch": bool(self.v_auto_rematch.get()),
             "stop_on_loss": bool(self.v_stop_on_loss.get()),
             "profile": self.v_profile.get().strip(),
+            # P1：仅提示 / 延迟策略 / 窗口体验
+            "hint_only": bool(self.v_hint_only.get()),
+            "delay_dist": self.v_delay_dist.get().strip(),
+            "long_think_prob": as_float("长考概率", self.v_long_think_prob),
+            "long_think_extra": as_float("长考加时", self.v_long_think_extra),
+            "delay_schedule": self.v_delay_schedule.get().strip(),
+            "always_on_top": bool(self.v_always_on_top.get()),
+            "sound_on": bool(self.v_sound_on.get()),
         }
         seed_txt = self.v_seed.get().strip()
         if seed_txt:
@@ -661,10 +1170,21 @@ class GomokuGui:
                     return f"{PROFILE_BUSY_MESSAGE}（原始信息：{_shorten(raw)}）"
             except Exception:
                 pass
-        # 只有浏览器模式（或异常本身明显来自 Playwright/Chromium）才套浏览器类中文提示；
-        # 无浏览器协议（headless）的英文异常原样返回，避免张冠李戴。
-        browser_ctx = mode.startswith("browser-") or any(
-            marker in low for marker in ("playwright", "connect_over_cdp", "browsertype", "target page, context or browser")
+        # 只有异常本身明显来自 Playwright/Chromium 才套浏览器类中文提示；
+        # 无浏览器协议（headless）或业务层的普通异常原样返回，避免张冠李戴。
+        browser_ctx = any(
+            marker in low
+            for marker in (
+                "playwright",
+                "connect_over_cdp",
+                "browsertype",
+                "target page, context or browser",
+                "protocol error",
+                "locator.",
+                "browsercontext",
+                "browser has been closed",
+                "browser closed",
+            )
         )
         closed_markers = (
             "target page, context or browser has been closed",
@@ -697,10 +1217,9 @@ class GomokuGui:
             "browsertype",
             "locator.",
             "page.",
-            "browser ",
             "browsercontext",
-            "cdp",
-            "websocket",
+            "protocol error",
+            "target page",
         )
         if browser_ctx and any(marker in low for marker in browser_markers):
             return (
@@ -719,6 +1238,7 @@ class GomokuGui:
         is_browser = mode.startswith("browser-")
         max_games = int(cfg.get("games", 1) or 1)
         auto_rematch = bool(cfg.get("auto_rematch", True))
+        hint_only = bool(cfg.get("hint_only", False))
         store = StatsStore(DEFAULT_STATS_PATH)
         runner = SeriesRunner(
             max_games=max_games,
@@ -736,6 +1256,31 @@ class GomokuGui:
         browser_site = None
         opponent_thread: Optional[threading.Thread] = None
         try:
+            # ---- P1：构造每手延迟策略（满足任一条件才启用；否则沿用旧的 delay_min/max/seed 路径） ----
+            delay_policy: Optional[DelayPolicy] = None
+            try:
+                schedule_values = parse_schedule(cfg.get("delay_schedule", ""))
+            except ValueError as exc:
+                raise RuntimeError(f"延迟序列无效：{exc}") from exc
+            if (
+                cfg.get("delay_max") is not None
+                or str(cfg.get("delay_dist", "uniform")) != "uniform"
+                or str(cfg.get("delay_schedule", "")).strip()
+                or float(cfg.get("long_think_prob", 0.0) or 0.0) > 0
+                or float(cfg.get("long_think_extra", 0.0) or 0.0) > 0
+            ):
+                delay_policy = DelayPolicy(
+                    mode=cfg.get("delay_dist", "uniform"),
+                    min_s=cfg["delay_min"],
+                    max_s=cfg["delay_max"],
+                    seed=cfg["delay_seed"],
+                    long_think_prob=float(cfg.get("long_think_prob", 0.0) or 0.0),
+                    long_think_extra=float(cfg.get("long_think_extra", 0.0) or 0.0),
+                    schedule=schedule_values,
+                )
+                logger.info("延迟策略已启用：%s", delay_policy)
+            if hint_only:
+                logger.info("仅提示模式：机器人只标出建议落点，不会自动点击；请在 Chrome 窗口自行落子")
             engine.start()
             if mode == "browser-public":
                 browser_site = self._open_browser_site(cfg, "browser_public")
@@ -821,22 +1366,25 @@ class GomokuGui:
                 if game_idx > max_games:
                     break
                 self.q.put(("game_start", game_idx, max_games))
-                controller = BotController(
-                    engine,
-                    site_adapter,
-                    time_ms=cfg["time_ms"],
-                    poll_interval=0.08,
-                    confirm_timeout=5.0,
-                    start_timeout=300.0,
-                    max_moves=cfg["max_moves"],
-                    delay_min=cfg["delay_min"],
-                    delay_max=cfg["delay_max"],
-                    delay_mode="uniform",
-                    delay_seed=cfg["delay_seed"],
-                    log_path=str(ROOT / "logs" / f"events_gui_{series_ts}_g{game_idx}.jsonl"),
-                    on_snapshot=lambda s: self.q.put(("snapshot", s)),
-                    should_stop=self.stop_event.is_set,
-                )
+                controller_kwargs: Dict[str, Any] = {
+                    "time_ms": cfg["time_ms"],
+                    "poll_interval": 0.08,
+                    "confirm_timeout": 5.0,
+                    "start_timeout": 300.0,
+                    "max_moves": cfg["max_moves"],
+                    "delay_min": cfg["delay_min"],
+                    "delay_max": cfg["delay_max"],
+                    "delay_mode": "uniform",
+                    "delay_seed": cfg["delay_seed"],
+                    "dry_run": hint_only,
+                    "log_path": str(ROOT / "logs" / f"events_gui_{series_ts}_g{game_idx}.jsonl"),
+                    "on_event": lambda ev: self.q.put(("event", ev)),
+                    "on_snapshot": lambda s: self.q.put(("snapshot", s)),
+                    "should_stop": self.stop_event.is_set,
+                }
+                if delay_policy is not None:
+                    controller_kwargs["delay_policy"] = delay_policy
+                controller = BotController(engine, site_adapter, **controller_kwargs)
                 result = controller.run()
                 last_result = result
                 final: Optional[Dict[str, Any]] = None
@@ -845,7 +1393,23 @@ class GomokuGui:
                 except Exception as snap_exc:
                     logger.warning("读取对局结束状态失败（本局战绩可能记为 unknown）：%s", snap_exc)
                 last_final = final
-                rec = runner.record_game(result.to_dict(), final)
+                result_dict = result.to_dict()
+                if hint_only:
+                    # 仅提示 = 人自己下、机器人只给建议：练习不计入战绩与对局记录。
+                    logger.info("仅提示模式：本次练习不计入战绩与对局记录")
+                    break
+                rec = runner.record_game(result_dict, final)
+                # P1：把本局写盘为可复盘记录（失败只警告，不影响对局/战绩）。
+                try:
+                    record_path = gamerecords.save_game(
+                        rec.to_dict(),
+                        result_dict.get("moves") or [],
+                        final_state=final,
+                    )
+                    self.q.put(("record_saved", str(record_path)))
+                    logger.info("对局记录已保存：%s", record_path)
+                except Exception as save_exc:
+                    logger.warning("保存对局记录失败（不影响对局与战绩）：%s", save_exc)
                 summary_text = format_stats_text(store.summary())
                 self.q.put(("game_done", rec.to_dict(), summary_text))
 
@@ -877,6 +1441,10 @@ class GomokuGui:
                 self.q.put(("done", last_result.to_dict(), summary))
         except Exception as exc:
             logging.getLogger("gomoku_bot.gui").exception("worker failed: %s", exc)
+            try:
+                self._save_error_screenshot(browser_site, logger)
+            except Exception:
+                pass
             self.q.put(("error", self._friendly_error(exc, cfg)))
         finally:
             self.stop_event.set()
@@ -1141,6 +1709,38 @@ class GomokuGui:
         return "  ".join(parts)
 
     # --------------------------------------------------------------- polling
+    def _handle_controller_event(self, ev: Any) -> None:
+        """处理 BotController ``on_event`` 事件：hint → 绿色高亮 + 状态栏 + 日志 + 提示音；click → 坐标日志。"""
+        if not isinstance(ev, dict):
+            return
+        name = ev.get("event")
+        row, col = ev.get("row"), ev.get("col")
+        if name == "hint":
+            try:
+                r, c = int(row), int(col)
+            except (TypeError, ValueError):
+                return
+            if not (0 <= r < 15 and 0 <= c < 15):
+                return
+            self._hint = (r, c)
+            # 用当前这一帧棋盘视图重绘（叠绿色圆环）；还没有任何快照时至少画出空棋盘+绿环。
+            self._draw_board(self._view_board, self._view_last, self._view_moves)
+            coord = coord_name(r, c)
+            self._log(f"建议落子：{coord}")
+            if self._run_hint_only:
+                self.v_status.set(f"仅提示：建议 {coord}（请在 Chrome 窗口落子）")
+            self._play_sound()
+        elif name == "click":
+            coord = _safe_coord(row, col)
+            moves_n = ev.get("moves")
+            try:
+                if moves_n is not None:
+                    self._log(f"落子：{coord}（第 {int(moves_n) + 1} 手）")
+                else:
+                    self._log(f"落子：{coord}")
+            except Exception:
+                self._log(f"落子：{coord}")
+
     def _poll_queue(self) -> None:
         try:
             for _ in range(300):
@@ -1170,16 +1770,29 @@ class GomokuGui:
                     key = (str(board), len(moves), (last or {}).get("row"), (last or {}).get("col"))
                     if key != self._last_board_key:
                         self._last_board_key = key
-                        self._draw_board(board, last)
+                        # 局面变化：旧提示作废（等 controller 对新局面给出新的 hint），记录当前视图供提示重绘。
+                        self._hint = None
+                        self._view_board = board
+                        self._view_last = last
+                        self._view_moves = list(moves) if isinstance(moves, (list, tuple)) else moves
+                        self._draw_board(board, last, moves)
                     if snap.get("in_game") and not self.stop_event.is_set():
-                        color = snap.get("my_color")
-                        turn = "轮到我" if snap.get("my_turn") else "等对手"
-                        if self._series_total > 1:
-                            self.v_status.set(
-                                f"运行中 · 第 {self._current_game_idx}/{self._series_total} 局 · 我={color} · {turn}"
-                            )
+                        if self._run_hint_only and self._hint is not None:
+                            # 仅提示模式：保持显示当前建议点，不被高频快照覆盖。
+                            self.v_status.set(f"仅提示：建议 {_safe_coord(*self._hint)}（请在 Chrome 窗口落子）")
                         else:
-                            self.v_status.set(f"运行中 · 我={color} · {turn}")
+                            color = snap.get("my_color")
+                            turn = "轮到我" if snap.get("my_turn") else "等对手"
+                            if self._series_total > 1:
+                                self.v_status.set(
+                                    f"运行中 · 第 {self._current_game_idx}/{self._series_total} 局 · 我={color} · {turn}"
+                                )
+                            else:
+                                self.v_status.set(f"运行中 · 我={color} · {turn}")
+                elif kind == "event":
+                    self._handle_controller_event(item[1] if len(item) > 1 else None)
+                elif kind == "record_saved":
+                    self._last_record_path = str(item[1])
                 elif kind == "invite":
                     if item[1]:
                         self.v_invite.set(item[1])
@@ -1214,6 +1827,7 @@ class GomokuGui:
                     except Exception:
                         pass
                     self._log("战绩：" + str(item[2]))
+                    self._play_sound()
                 elif kind == "done":
                     self._log("RESULT " + str(item[1]))
                     self.v_status.set("已结束：" + str(item[2]))
@@ -1231,6 +1845,8 @@ class GomokuGui:
 
 
 def main() -> None:
+    # P1：Windows 进程级 DPI 感知（必须在创建任何 Tk 窗口之前）；直接构造 GomokuGui 的测试不受影响。
+    _enable_windows_dpi_awareness()
     lock = acquire_gui_lock()
     if lock is None:
         # 已有实例在运行：弹中文提示后直接退出，不再创建第二个窗口。
@@ -1249,6 +1865,7 @@ def main() -> None:
         return
     try:
         root = tk.Tk()
+        _apply_tk_dpi_scaling(root)
         try:
             style = ttk.Style(root)
             if "vista" in style.theme_names():

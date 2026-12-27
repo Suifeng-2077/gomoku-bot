@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 import threading
 import time
@@ -28,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .board import EMPTY
 from .controller import BotController
+from . import gamerecords
+from .delay_policy import DISTRIBUTIONS, DelayPolicy, parse_schedule
 from .headless_site import HeadlessSite
 from .session import GameRecord, SeriesRunner
 from .stats import DEFAULT_STATS_PATH, StatsStore, normalize_result
@@ -425,6 +428,45 @@ def _read_final_state(site_client: Any, is_browser: bool) -> Optional[Dict[str, 
     return raw if isinstance(raw, dict) else None
 
 
+def _build_delay_policy(args: argparse.Namespace) -> Optional[DelayPolicy]:
+    """Build a DelayPolicy only when any new delay option is active.
+
+    With no explicit delay-max/dist/schedule and no long-think options this
+    returns ``None`` so ``_play_series`` omits the ``delay_policy`` keyword
+    entirely and BotController keeps its legacy delay path unchanged.
+    """
+    delay_dist = getattr(args, "delay_dist", None)
+    delay_max = getattr(args, "delay_max", None)
+    raw_schedule = getattr(args, "delay_schedule", "") or ""
+    schedule = parse_schedule(raw_schedule)
+    long_prob = getattr(args, "long_think_prob", 0.0)
+    long_prob = 0.0 if long_prob is None else float(long_prob)
+    long_extra = getattr(args, "long_think_extra", 0.0)
+    long_extra = 0.0 if long_extra is None else float(long_extra)
+    if not math.isfinite(long_prob) or not 0.0 <= long_prob <= 1.0:
+        raise ValueError(f"长思考概率 long_think_prob 必须在 0 到 1 之间，当前为 {long_prob!r}")
+    if not math.isfinite(long_extra) or long_extra < 0.0:
+        raise ValueError(f"长思考加时 long_think_extra 不能为负数，当前为 {long_extra!r}")
+    wants_policy = (
+        delay_max is not None
+        or delay_dist is not None
+        or bool(schedule)
+        or long_prob > 0
+        or long_extra > 0
+    )
+    if not wants_policy:
+        return None
+    return DelayPolicy(
+        mode=delay_dist or getattr(args, "delay_mode", "uniform"),
+        min_s=getattr(args, "delay_min", 0.0),
+        max_s=delay_max,
+        seed=getattr(args, "delay_seed", None),
+        long_think_prob=long_prob,
+        long_think_extra=long_extra,
+        schedule=schedule,
+    )
+
+
 def _play_series(
     args: argparse.Namespace,
     mode: str,
@@ -442,10 +484,13 @@ def _play_series(
 
     One fresh :class:`BotController` and one fresh per-game event log
     (``events_<mode>_<stamp>_g<index>.jsonl``) are created for every game.
-    Prints ``GAME=`` per game, then ``SUMMARY=``, ``GAMES=`` and the final
-    game's historical ``RESULT=`` line.  Returns 0 when every played game
-    finished as ``ended``/``max_moves`` and any attempted rematch succeeded;
-    game error/timeout/stopped or a failed rematch returns 1.
+    A series-wide DelayPolicy is built only when delay options request it.
+    Prints ``GAME=`` per game, then optional ``RECORD=``/``SGF=``, then
+    ``SUMMARY=``, ``GAMES=``, the final game's historical ``RESULT=`` line and
+    optional ``CSV=``.  Returns 0 when every played game finished as
+    ``ended``/``max_moves`` and any attempted rematch succeeded; game
+    error/timeout/stopped or a failed rematch returns 1; invalid delay options
+    return 2.
     """
     log = logging.getLogger("gomoku_bot")
     records_out: List[Dict[str, Any]] = []
@@ -453,26 +498,35 @@ def _play_series(
     had_bad_status = False
     rematch_failed = False
     auto_rematch = bool(getattr(args, "auto_rematch", True))
+    hint_only = bool(getattr(args, "hint_only", False))
+    dry_run = bool(getattr(args, "dry_run", False) or hint_only)
+    try:
+        delay_policy = _build_delay_policy(args)
+    except (ValueError, TypeError) as exc:
+        print(f"DELAY_ERROR={exc}", file=sys.stderr, flush=True)
+        log.error("invalid delay options: %s", exc)
+        return 2
 
     while True:
         game_no = runner.games_played + 1
         event_path = log_dir / f"events_{mode}_{stamp}_g{game_no}.jsonl"
-        controller = BotController(
-            engine,
-            site_adapter,
-            time_ms=args.time_ms,
-            poll_interval=args.poll_interval,
-            confirm_timeout=args.confirm_timeout,
-            start_timeout=args.start_timeout,
-            max_moves=args.max_moves,
-            dry_run=args.dry_run,
-            click_delay=args.click_delay,
-            delay_min=args.delay_min,
-            delay_max=args.delay_max,
-            delay_mode=args.delay_mode,
-            delay_seed=args.delay_seed,
-            log_path=str(event_path),
-        )
+        controller_kwargs: Dict[str, Any] = {
+            "time_ms": args.time_ms,
+            "poll_interval": args.poll_interval,
+            "confirm_timeout": args.confirm_timeout,
+            "start_timeout": args.start_timeout,
+            "max_moves": args.max_moves,
+            "dry_run": dry_run,
+            "click_delay": args.click_delay,
+            "delay_min": args.delay_min,
+            "delay_max": args.delay_max,
+            "delay_mode": args.delay_mode,
+            "delay_seed": args.delay_seed,
+            "log_path": str(event_path),
+        }
+        if delay_policy is not None:
+            controller_kwargs["delay_policy"] = delay_policy
+        controller = BotController(engine, site_adapter, **controller_kwargs)
         result = controller.run()
         result_dict = result.to_dict()
         final_state = _read_final_state(site_client, is_browser)
@@ -480,6 +534,36 @@ def _play_series(
         rec_out = rec.to_dict()
         records_out.append(rec_out)
         print("GAME=" + json.dumps(rec_out, ensure_ascii=False), flush=True)
+
+        no_stats = bool(getattr(args, "no_stats", False))
+        no_records = bool(getattr(args, "no_records", False))
+        if not no_stats and not no_records:
+            moves = result_dict.get("moves") or []
+            try:
+                record_path = gamerecords.save_game(
+                    rec.to_dict(),
+                    moves,
+                    final_state=final_state,
+                    directory=getattr(args, "records_dir", None),
+                )
+            except Exception as exc:
+                print(f"RECORD_ERROR={exc}", flush=True)
+                log.warning("could not save game record: %s", exc)
+            else:
+                print("RECORD=" + str(record_path), flush=True)
+                sgf_dir = getattr(args, "export_sgf", None)
+                if sgf_dir:
+                    sgf_target = Path(sgf_dir) / f"{Path(record_path).stem}.sgf"
+                    try:
+                        game_doc = dict(rec_out)
+                        game_doc["moves"] = moves
+                        sgf_path = gamerecords.export_sgf(game_doc, sgf_target)
+                    except Exception as exc:
+                        print(f"SGF_ERROR={exc}", flush=True)
+                        log.warning("could not export SGF: %s", exc)
+                    else:
+                        print("SGF=" + str(sgf_path), flush=True)
+
         final_out = _legacy_result_out(result_dict, final_state, is_browser)
         if rec.status not in ("ended", "max_moves"):
             had_bad_status = True
@@ -506,6 +590,15 @@ def _play_series(
     print("GAMES=" + json.dumps(records_out, ensure_ascii=False), flush=True)
     if final_out is not None:
         print("RESULT=" + json.dumps(final_out, ensure_ascii=False), flush=True)
+    export_csv = getattr(args, "export_csv", None)
+    if export_csv:
+        try:
+            csv_path = gamerecords.export_csv(records_out, export_csv)
+        except Exception as exc:
+            print(f"CSV_ERROR={exc}", flush=True)
+            log.warning("could not export CSV: %s", exc)
+        else:
+            print("CSV=" + str(csv_path), flush=True)
     return 1 if (had_bad_status or rematch_failed) else 0
 
 
@@ -668,6 +761,34 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _probability_arg(value: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid probability: {value!r}") from None
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        raise argparse.ArgumentTypeError(f"--long-think-prob must be between 0 and 1, got {value!r}")
+    return number
+
+
+def _non_negative_float_arg(value: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid number: {value!r}") from None
+    if not math.isfinite(number) or number < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be a finite number >= 0, got {value!r}")
+    return number
+
+
+def _schedule_arg(value: str) -> str:
+    try:
+        parse_schedule(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="gomoku-bot", description="Rapfi + gomoku.com bot (MVP)")
     sub = p.add_subparsers(dest="mode", required=True)
@@ -686,7 +807,40 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--delay-max", type=float, default=None, help="maximum total seconds per move; enables randomized delay")
     common.add_argument("--delay-mode", choices=["uniform", "fixed"], default="uniform")
     common.add_argument("--delay-seed", type=int, default=None, help="seed for reproducible random delays")
+    common.add_argument(
+        "--delay-dist",
+        choices=list(DISTRIBUTIONS),
+        default=None,
+        help="per-move delay distribution (default: follow --delay-mode)",
+    )
+    common.add_argument(
+        "--long-think-prob",
+        type=_probability_arg,
+        default=0.0,
+        help="probability in [0,1] of adding the long-think bonus",
+    )
+    common.add_argument(
+        "--long-think-extra",
+        type=_non_negative_float_arg,
+        default=0.0,
+        help="extra seconds added on a long-think move",
+    )
+    common.add_argument(
+        "--delay-schedule",
+        type=_schedule_arg,
+        default="",
+        help="comma-separated per-move delays in seconds; overrides the distribution",
+    )
     common.add_argument("--dry-run", action="store_true", help="only print engine suggestions, never move")
+    common.add_argument("--hint-only", action="store_true", help="compute and emit hints only; never click (same as --dry-run)")
+    common.add_argument("--no-records", action="store_true", help="do not save replayable per-game JSON records")
+    common.add_argument(
+        "--records-dir",
+        default=None,
+        help="directory for replayable game records (default: games/records)",
+    )
+    common.add_argument("--export-sgf", default=None, metavar="DIR", help="also export each saved game as SGF into DIR")
+    common.add_argument("--export-csv", default=None, metavar="PATH", help="export this series as CSV to PATH")
     common.add_argument("--log-dir", default=None)
     common.add_argument("--verbose", action="store_true")
     common.add_argument("--games", type=_positive_int, default=1, help="total games to play in this series (default: 1)")

@@ -115,6 +115,7 @@ class BotController:
         delay_max: Optional[float] = None,
         delay_mode: str = "uniform",
         delay_seed: Optional[int] = None,
+        delay_policy: Any = None,
         log_path: Optional[str] = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
@@ -138,6 +139,11 @@ class BotController:
             raise ValueError("delay_mode must be 'uniform' or 'fixed'")
         if self.delay_min < 0 or (self.delay_max is not None and self.delay_max < self.delay_min):
             raise ValueError("require 0 <= delay_min <= delay_max")
+        # Optional DelayPolicy (gomoku_bot.delay_policy): when provided it
+        # replaces the delay_min/delay_max/delay_mode/delay_seed sampling.
+        if delay_policy is not None and not callable(getattr(delay_policy, "sample", None)):
+            raise ValueError("delay_policy 必须提供可调用的 sample(move_index) 方法")
+        self.delay_policy = delay_policy
         self._rng = random.Random(delay_seed) if delay_seed is not None else random.Random()
         self._delay_key: Optional[Tuple[int, int, int]] = None
         self._delay_target: Optional[float] = None
@@ -313,7 +319,14 @@ class BotController:
                     # at about turn_started + target (or as soon as engine is ready).
                     self._delay_key = sig
                     self._turn_started_at = self.clock()
-                    if self.delay_max is not None:
+                    if self.delay_policy is not None:
+                        # our_index = number of our own stones already on the
+                        # board, i.e. 0-based index of the move we are about to
+                        # make in this game.
+                        our_stone = BLACK if my_color_name == "black" else WHITE
+                        our_index = sum(1 for _, _, stone in moves if stone == our_stone)
+                        self._delay_target = float(self.delay_policy.sample(our_index))
+                    elif self.delay_max is not None:
                         if self.delay_mode == "fixed":
                             self._delay_target = self.delay_min
                         else:
@@ -369,7 +382,11 @@ class BotController:
                     self.sleep(self.poll_interval)
                     continue
 
-                if self.delay_max is not None and self._delay_target is not None and self._turn_started_at is not None:
+                if (
+                    (self.delay_max is not None or self.delay_policy is not None)
+                    and self._delay_target is not None
+                    and self._turn_started_at is not None
+                ):
                     remaining = self._delay_target - (self.clock() - self._turn_started_at)
                     if remaining > 0:
                         self.sleep(remaining)
